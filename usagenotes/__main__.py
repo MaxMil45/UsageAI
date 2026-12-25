@@ -14,12 +14,13 @@ from typing import Any
 from .analyze import build_snapshot, exportable_job_record
 from .cache import atomic_write_json, atomic_write_text, load_cache, save_cache
 from .gh_prs import load_merged_prs
+from .insights import job_cost_lines, warning_lines
 from .notes import update_notes
 from .parsers import load_antigravity_data, load_claude_data, load_codex_data
 from .privacy import sanitize_label
 from .readings import (
     claude_steps,
-    describe,
+    codex_steps,
     gemini_steps,
     parse_duration,
     record_readings,
@@ -66,45 +67,26 @@ def _print_summary(snapshot: dict[str, Any], report_path: Path, notes_stats: dic
     now_info = snapshot["now"]
     print("UsageNotes summary")
     print("------------------")
-    for w in now_info["codex"]:
-        tag = " [NEAR LIMIT >=80%]" if w["level"] == "danger" else (" [HEADS UP >=60%]" if w["level"] == "warn" else "")
-        print(f"ChatGPT {w['label']}: {w['used_pct']:.0f}% used, resets {w['resets_text']} ({w['resets_in']}){tag}")
-        print(f"  pace: {w['pace_text']}")
-    if not now_info["codex"]:
-        print("ChatGPT: no rate-limit log found")
+    for row in now_info["allowance"]:
+        tag = " [NEAR LIMIT >=80%]" if row["level"] == "danger" else (" [HEADS UP >=60%]" if row["level"] == "warn" else "")
+        resets = f", resets {row['resets_text']}" if row["resets_text"] else ""
+        print(f"{row['label']}: {row['figure']}{resets}{tag}")
+        if row["pace_text"]:
+            print(f"  pace: {row['pace_text']}")
+        for line in row["detail"]:
+            print(f"  {line}")
 
-    c = now_info["claude"]
-    if c["active"]:
-        tag = " [NEAR LIMIT >=80%]" if c["level"] == "danger" else (" [HEADS UP >=60%]" if c["level"] == "warn" else "")
-        if c["pct_high"] is not None:
-            print(
-                f"Claude 5 hours (estimate): ~{c['pct_low']:.0f}-{c['pct_high']:.0f}% "
-                f"({c['used_units']:.1f} units since {c['start_text']}, ends {c['resets_text']}){tag}"
-            )
-            print(f"  pace: {c['pace_text']}")
-        else:
-            print(f"Claude 5 hours (estimate): {c['used_units']:.1f} units since {c['start_text']}, ends {c['resets_text']} (no earlier limit hit)")
-        print("  note: leaves out claude.ai web/desktop chats")
-        cw_threads = snapshot["where"]["claude_window"].get("by_thread") or []
-        if cw_threads:
-            top = ", ".join(f"{t['title'][:20]} {t['pct']:.0f}%" for t in cw_threads[:5])
-            print(f"  this window: {top}")
-    else:
-        print("Claude 5 hours (estimate): no window running, nothing used")
-
-    for provider, label in (("claude", "Claude"), ("codex", "ChatGPT"), ("gemini", "Gemini")):
-        state = now_info["readings"][provider]
-        if state:
-            real, since = describe(state)
-            print(f"{label}: {real} {since}".rstrip())
+    for line in warning_lines(snapshot["warnings"]):
+        print(f"Do: {line}")
+    for line in job_cost_lines(snapshot["job_costs"]):
+        print(line)
 
     g = now_info["gemini"]
     if g["available"]:
         t5 = g["tokens_5h"]
         tp = g["tokens_period"]
         print(
-            f"Gemini/Antigravity: percentage not saved in the files read here (T3 Code's usage page shows it) "
-            f"(5h: {t5.get('input',0)+t5.get('output',0):,} in/out, {t5.get('cache_read',0):,} cached; "
+            f"Gemini/Antigravity tokens (5h: {t5.get('input',0)+t5.get('output',0):,} in/out, {t5.get('cache_read',0):,} cached; "
             f"{snapshot['lookback_days']}d: {tp.get('input',0)+tp.get('output',0):,} in/out)"
         )
     else:
@@ -149,14 +131,27 @@ def _reading_main(argv: list[str]) -> int:
         rp.add_argument(f"--{window}-left", type=float, default=None, help="Percent left (0 = limit hit)")
         rp.add_argument(f"--{window}-resets-in", default=None, help="e.g. 45m, 3h or 2d")
     home = Path.home()
+    rp.add_argument("--at", default=None, metavar="HH:MM", help="When the reading was taken, if not now (local time)")
     rp.add_argument("--data-dir", type=Path, default=DEFAULT_ROOT / "data")
     rp.add_argument("--claude-dir", type=Path, default=home / ".claude" / "projects")
+    rp.add_argument("--codex-dir", type=Path, default=home / ".codex")
     rp.add_argument("--t3-dir", type=Path, default=home / ".t3" / "userdata")
     rp.add_argument("--now", default=None, help=argparse.SUPPRESS)
     args = rp.parse_args(argv)
     now = _parse_now(args.now)
 
-    reading: dict[str, Any] = {"provider": args.provider, "at": now, "source": "manual"}
+    at = now
+    if args.at is not None:
+        try:
+            clock = dt.datetime.strptime(args.at, "%H:%M")
+        except ValueError:
+            rp.error("--at must be a time such as 14:05")
+        taken = dt.datetime.fromtimestamp(now).replace(hour=clock.hour, minute=clock.minute, second=0, microsecond=0)
+        if taken.timestamp() > now:
+            taken -= dt.timedelta(days=1)  # a later clock time means yesterday
+        at = taken.timestamp()
+
+    reading: dict[str, Any] = {"provider": args.provider, "at": at, "source": "manual"}
     for window in ("session", "week"):
         left = getattr(args, f"{window}_left")
         if left is not None:
@@ -168,7 +163,7 @@ def _reading_main(argv: list[str]) -> int:
             wait = parse_duration(raw)
             if wait is None:
                 rp.error(f"--{window}-resets-in must be a duration such as 45m, 3h or 2d")
-            reading[f"{window}_resets_at"] = int(now + wait)
+            reading[f"{window}_resets_at"] = int(at + wait)
     if "session_left" not in reading and "week_left" not in reading:
         rp.error("give --session-left or --week-left")
 
@@ -177,6 +172,10 @@ def _reading_main(argv: list[str]) -> int:
         args.data_dir.mkdir(parents=True, exist_ok=True)
         cache = load_cache(args.data_dir / "cache.json")
         steps = claude_steps(load_claude_data(args.claude_dir, cache, now, lookback_days=30))
+    elif args.provider == "codex":
+        args.data_dir.mkdir(parents=True, exist_ok=True)
+        cache = load_cache(args.data_dir / "cache.json")
+        steps = codex_steps(load_codex_data(args.codex_dir, cache, now, lookback_days=30))
     elif args.provider == "gemini":
         steps = gemini_steps(load_antigravity_data(args.t3_dir, now))
     record_readings(args.data_dir, args.provider, [reading], steps)
@@ -240,7 +239,7 @@ def main(argv: list[str] | None = None) -> int:
     t3_meta = load_t3_metadata(args.t3_dir)
     save_cache(cache_path, cache)
     claude_data["readings"] = sync_claude(args.data_dir, claude_data)
-    codex_data["readings"] = record_readings(args.data_dir, "codex", [], [])
+    codex_data["readings"] = record_readings(args.data_dir, "codex", [], codex_steps(codex_data))
     gemini_data["readings"] = sync_gemini(args.data_dir, args.gemini_dir, gemini_data, now)
 
     merged_prs = load_merged_prs(

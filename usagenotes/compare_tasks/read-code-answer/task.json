@@ -3,9 +3,16 @@
   "title": "Trace event pipeline to one exact count",
   "category": "code_reading",
   "difficulty": "easy-medium",
-  "expected_minutes": "5-8",
-  "allowed_files": ["ANSWER.json"],
-  "protected_files": ["ingest.py", "router.py", "sink.py", "pipeline.py"],
+  "expected_minutes": "1-3",
+  "allowed_files": [
+    "ANSWER.json"
+  ],
+  "protected_files": [
+    "ingest.py",
+    "router.py",
+    "sink.py",
+    "pipeline.py"
+  ],
   "reply_checks": [
     {
       "name": "states_answer_in_reply",

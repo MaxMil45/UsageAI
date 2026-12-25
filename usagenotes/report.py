@@ -6,7 +6,7 @@ import html
 from pathlib import Path
 from typing import Any
 
-from .readings import describe
+from .insights import fmt_share, job_cost_lines, warning_lines
 
 from .cache import atomic_write_text
 
@@ -221,66 +221,16 @@ def render_html(snapshot: dict[str, Any], notes_stats: dict[str, int] | None = N
 
     # --- Section: Now ---
     tiles: list[str] = []
-    for w in now_info["codex"]:
-        pct_text = f"{w['used_pct']:.0f}%" if w["active"] else "0%"
+    for row in now_info.get("allowance", []):
+        badge = "<span class='badge neutral'>Rough</span>" if row["rough"] else _badge(row["level"])
+        bar = _bar(min(row["used_pct"], 100.0), row["level"]) if row["used_pct"] is not None else ""
+        resets = f"<p class='sub'>Resets {_esc(row['resets_text'])}</p>" if row["resets_text"] else ""
         tiles.append(
-            f"<div class='tile'>"
-            f"<div><strong>ChatGPT { _esc(w['label']) }</strong>{_badge(w['level'])}</div>"
-            f"<div class='big'>{pct_text}</div>"
-            f"{_bar(w['used_pct'], w['level'])}"
-            f"<p class='sub'>Resets {_esc(w['resets_text'])} ({_esc(w['resets_in'])}) · read {_esc(w['read_text'])}</p>"
-            f"<p>{_esc(w['pace_text'])}</p>"
-            f"</div>"
-        )
-    if not now_info["codex"]:
-        tiles.append(
-            "<div class='tile'><div><strong>ChatGPT / Codex</strong>"
-            "<span class='badge neutral'>No log</span></div>"
-            "<p class='sub'>No Codex rate-limit log found on this computer.</p></div>"
-        )
-
-    readings = now_info.get("readings") or {}
-    for provider, label in (("claude", "Claude"), ("codex", "ChatGPT / Codex"), ("gemini", "Gemini / Antigravity")):
-        state = readings.get(provider)
-        if not state:
-            continue
-        real, since = describe(state)
-        left = state["session_left"] if state["session_left"] is not None else state["week_left"]
-        big = f"{left:.0f}% left" if left is not None else "—"
-        tiles.insert(
-            0,
-            f"<div class='tile'><div><strong>{_esc(label)}</strong><span class='badge ok'>Real reading</span></div>"
-            f"<div class='big'>{_esc(big)}</div><p>{_esc(real)}</p><p class='sub'>{_esc(since)}</p></div>",
-        )
-
-    c = now_info["claude"]
-    if readings.get("claude"):
-        pass  # the real reading replaces the rough estimate from old limit hits
-    elif c["active"]:
-        if c["pct_high"] is not None:
-            pct_line = f"~{c['pct_low']:.0f}–{c['pct_high']:.0f}%"
-            bar_pct = c["pct_high"]
-            hits_note = "Earlier limits: " + ", ".join(f"{x:.1f}" for x in c["limit_hits"])
-        else:
-            pct_line = f"{c['used_units']:.1f} units"
-            bar_pct = 0.0
-            hits_note = "No earlier limit hit recorded."
-        tiles.append(
-            f"<div class='tile'>"
-            f"<div><strong>Claude 5 hours</strong>{_badge(c['level'])}</div>"
-            f"<div class='big'>{_esc(pct_line)}</div>"
-            f"{_bar(bar_pct, c['level'])}"
-            f"<p class='sub'><strong>Estimate only.</strong> Leaves out claude.ai web/desktop chats. {c['used_units']:.1f} units since {_esc(c['start_text'])} · ends {_esc(c['resets_text'])} ({_esc(c['resets_in'])}).</p>"
-            f"<p>{_esc(c['pace_text'])}</p>"
-            f"<p class='sub'>{_esc(hits_note)}</p>"
-            f"</div>"
-        )
-    else:
-        tiles.append(
-            "<div class='tile'><div><strong>Claude 5 hours</strong>"
-            "<span class='badge ok'>Idle</span></div>"
-            "<div class='big'>0%</div>"
-            "<p class='sub'><strong>Estimate only.</strong> No 5-hour window running right now. Leaves out claude.ai web/desktop chats.</p></div>"
+            f"<div class='tile'><div><strong>{_esc(row['label'])}</strong>{badge}</div>"
+            f"<div class='big'>{_esc(row['figure'])}</div>{bar}{resets}"
+            f"<p>{_esc(row['pace_text'])}</p>"
+            + "".join(f"<p class='sub'>{_esc(line)}</p>" for line in row["detail"])
+            + "</div>"
         )
 
     g = now_info["gemini"]
@@ -290,9 +240,8 @@ def render_html(snapshot: dict[str, Any], notes_stats: dict[str, int] | None = N
         cost_txt = f" · ~${g['summary_cost_usd']:.2f} API-equiv ({_esc(g['summary_days'])})" if g.get("summary_cost_usd") is not None else ""
         tiles.append(
             f"<div class='tile'>"
-            f"<div><strong>Gemini / Antigravity</strong><span class='badge neutral'>No reading</span></div>"
-            f"<div class='big'>No reading</div>"
-            f"<p class='sub'>The percentage is not saved in the files this tool reads; T3 Code\'s usage page shows it. Enter it with <code>python -m usagenotes reading gemini</code>.</p>"
+            f"<div><strong>Gemini tokens</strong></div>"
+            f"<p class='sub'>The percentage is not saved in the files this tool reads; T3 Code\'s usage page shows it.</p>"
             f"<p>Last 5h: <strong>{_fmt_toks(t5.get('input', 0) + t5.get('output', 0))}</strong> in/out, {_fmt_toks(t5.get('cache_read', 0))} cached.</p>"
             f"<p class='sub'>Last {days}d: {_fmt_toks(tp.get('input', 0) + tp.get('output', 0))} in/out, {_fmt_toks(tp.get('cache_read', 0))} cached{cost_txt}.</p>"
             f"</div>"
@@ -348,20 +297,63 @@ def render_html(snapshot: dict[str, Any], notes_stats: dict[str, int] | None = N
             f"<a href='{_esc(p['url'])}'>#{p['number']}</a>" if p.get("url") else f"#{p['number']}"
             for p in r["prs"][:6]
         ) or "—"
-        per_pr = f"{r['claude_per_pr']:.2f} u/PR" if r["claude_per_pr"] is not None else "—"
         oc_rows.append(
             f"<tr><td>{_esc(r['project'])}</td>"
             f"<td class='num'>{r['claude_units']:.2f} u</td>"
             f"<td class='num'>{r['codex_units']:.2f} M</td>"
             f"<td class='num'>{r['merged_prs']}</td>"
-            f"<td class='num'>{_esc(per_pr)}</td>"
             f"<td>{pr_links}</td></tr>"
         )
     outcomes_table = (
-        "<div class='table-wrap'><table><thead><tr><th>Project</th><th class='num'>Claude (est.)</th><th class='num'>ChatGPT (wtd)</th><th class='num'>Merged PRs</th><th class='num'>Claude / PR</th><th>PRs</th></tr></thead>"
+        "<div class='table-wrap'><table><thead><tr><th>Project</th><th class='num'>Claude (est.)</th><th class='num'>ChatGPT (wtd)</th><th class='num'>Merged PRs</th><th>PRs</th></tr></thead>"
         f"<tbody>{''.join(oc_rows)}</tbody></table></div>"
         if oc_rows
         else "<p class='sub'>No project usage or merged PRs in this range.</p>"
+    )
+
+    # --- Sections: warnings and job cost ---
+    advice = warning_lines(snapshot["warnings"]) if snapshot.get("warnings") else []
+    warnings_html = (
+        "<ul>" + "".join(f"<li>{_esc(line)}</li>" for line in advice) + "</ul>"
+        if advice
+        else "<p class='sub'>Nothing to change right now.</p>"
+    ) + "<p class='sub'>From Claude logs only. Extra costs are estimates.</p>"
+
+    jc = snapshot.get("job_costs") or {"rows": [], "with_result": 0, "without_result": 0, "running": 0, "uncalibrated": [],
+                                      "by_model": [], "by_project": [], "orchestration": []}
+
+    def cost_table(title: str, first: str, rows: list[dict[str, Any]]) -> str:
+        if not rows:
+            return ""
+        body = "".join(
+            f"<tr><td>{_esc(r['provider'])}</td><td>{_esc(r['name'])}</td>"
+            f"<td class='num'>{r['jobs']}</td><td class='num'>{_esc(fmt_share(r['low'], r['high']))}</td></tr>"
+            for r in rows
+        )
+        return (
+            f"<h3>{_esc(title)}</h3><div class='table-wrap'><table><thead><tr><th>Tool</th><th>{first}</th>"
+            f"<th class='num'>Jobs</th><th class='num'>Median cost</th></tr></thead><tbody>{body}</tbody></table></div>"
+        )
+
+    job_rows = "".join(
+        f"<tr><td>{_esc(r['date'])}</td><td>{_esc(r['title'])}</td><td>{_esc(r['project'] or 'Unknown')}</td>"
+        f"<td>{_esc(r['model'])}</td>"
+        f"<td>{_esc(r['result'] if r['has_result'] else 'no result: ' + r['result'])}"
+        f"{'' if r['finished'] else ' (still running)'}</td>"
+        f"<td class='num'>{_esc(fmt_share(*r['share']) if r['share'] else 'no figure')}</td></tr>"
+        for r in sorted(jc["rows"], key=lambda r: not r["has_result"])
+    )
+    costs_html = (
+        f"<p>{_esc(job_cost_lines(jc)[0])}</p>"
+        "<p class='sub'>A result is a merged PR of the job's own, or a job you marked useful. "
+        "Costs are estimated ranges, worked out from your real readings.</p>"
+        + (f"<p class='sub'>No figure for {_esc(', '.join(jc['uncalibrated']))}: no reading to calibrate from.</p>" if jc["uncalibrated"] else "")
+        + cost_table("Per model", "Model", jc["by_model"])
+        + cost_table("Per project", "Project", jc["by_project"])
+        + cost_table("Orchestration threads (kept out of the figures above)", "Model", jc["orchestration"])
+        + "<h3>Every job</h3><div class='table-wrap'><table><thead><tr><th>Date</th><th>Job</th><th>Project</th>"
+        "<th>Model</th><th>Result</th><th class='num'>Cost</th></tr></thead>"
+        f"<tbody>{job_rows}</tbody></table></div>"
     )
 
     # --- Section: Words ---
@@ -586,13 +578,23 @@ def render_html(snapshot: dict[str, Any], notes_stats: dict[str, int] | None = N
 </header>
 
 <section id="now">
-  <h2>1. Now</h2>
+  <h2>Now</h2>
   <div class="grid">{''.join(tiles)}</div>
   <p class="sub">Warnings show at <strong>60%</strong> (heads up) and <strong>80%</strong> (near limit). Claude units match <code>usage.py</code> list-price weights.</p>
 </section>
 
+<section id="advice">
+  <h2>Do this to use less</h2>
+  {warnings_html}
+</section>
+
+<section id="costs">
+  <h2>Cost per finished job</h2>
+  {costs_html}
+</section>
+
 <section id="where">
-  <h2>2. Where it went</h2>
+  <h2>Where it went</h2>
   {where_win_html}
   <div class="grid">
     <div>{_render_simple_table(f'Claude by project ({days}d, est.)', cp['by_project'], 'u')}</div>
@@ -609,31 +611,31 @@ def render_html(snapshot: dict[str, Any], notes_stats: dict[str, int] | None = N
 </section>
 
 <section id="rereading">
-  <h2>3. Re-reading &amp; what-if shortening</h2>
+  <h2>Re-reading &amp; what-if shortening</h2>
   {rereading_html}
 </section>
 
 <section id="models">
-  <h2>4. By model and effort (medians)</h2>
+  <h2>By model and effort (medians)</h2>
   <div class="note"><strong>Models got different jobs, so this is not a fair test.</strong> New model names work automatically with no code change. Empty cells mean the log does not record that field. Active time uses T3 Code's completed run times when available, otherwise sums gaps of 5 minutes or less between steps (source stored per job in <code>data/jobs.jsonl</code>).</div>
   {models_effort_table}
 </section>
 
 <section id="outcomes">
-  <h2>5. What came out</h2>
+  <h2>What came out</h2>
   <div class="note"><strong>A merged PR is not the same as value.</strong> Use <code>python -m usagenotes mark &lt;job_id&gt; useful</code> or <code>not-useful</code> to record what actually helped.</div>
   <p class="sub">{_esc(oc['gh_note'])} Marked so far: {oc['marks_useful']} useful, {oc['marks_not_useful']} not useful.</p>
   {outcomes_table}
 </section>
 
 <section id="words">
-  <h2>6. Words in requests</h2>
+  <h2>Words in requests</h2>
   <div class="note"><strong>This does not prove a cause.</strong> Words only appear alongside usage; project size, task difficulty, and thread length matter more.</div>
   {words_html}
 </section>
 
 <section id="notes">
-  <h2>7. Notes &amp; recent jobs</h2>
+  <h2>Notes &amp; recent jobs</h2>
   <p class="sub">Plain-English entries are saved in <code>data/notes.md</code>.{_esc(ns_line)} Edited entries are never overwritten.</p>
   <div class="table-wrap">
     <table>

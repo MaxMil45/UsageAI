@@ -1,0 +1,12 @@
+{
+  "id": "version-sort",
+  "title": "Fix version ordering",
+  "category": "bug_fix",
+  "difficulty": "medium",
+  "expected_minutes": "2-5",
+  "allowed_files": [
+    "versions.py"
+  ],
+  "protected_files": [],
+  "brief": "sort_versions(list) in versions.py must return versions oldest first. A version is 'MAJOR.MINOR.PATCH', optionally followed by '-' and a lower-case word. Numbers compare as numbers. A version with a word comes before the same version without one; words compare alphabetically."
+}

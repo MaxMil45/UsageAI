@@ -1,0 +1,12 @@
+{
+  "id": "merge-intervals",
+  "title": "Merge overlapping intervals",
+  "category": "small_feature",
+  "difficulty": "medium",
+  "expected_minutes": "2-5",
+  "allowed_files": [
+    "intervals.py"
+  ],
+  "protected_files": [],
+  "brief": "Write merge(intervals) in intervals.py. It takes a list of (start, end) pairs with start <= end and returns the merged intervals sorted by start. Overlapping or touching intervals (one ends where the next starts) are merged. The input list is not modified."
+}

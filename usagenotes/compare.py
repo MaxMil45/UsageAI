@@ -27,6 +27,7 @@ from typing import Any
 
 from .analyze import analyze_now
 from .cache import load_cache
+from .compare_stats import detectable_lines
 from .compare_report import write_compare_report
 from .readings import (
     claude_steps,
@@ -40,10 +41,10 @@ from .readings import (
 )
 from .parsers import load_antigravity_data, load_claude_data, load_codex_data
 
-TASK_SET_VERSION = "1.0.0"
+TASK_SET_VERSION = "2.0.0"
 DEFAULT_ROOT = Path(__file__).resolve().parent.parent
 TASKS_DIR = Path(__file__).resolve().parent / "compare_tasks"
-DEFAULT_REPEATS = 3
+DEFAULT_REPEATS = 1
 DEFAULT_MAX_ALLOWANCE_PCT = 60.0
 DEFAULT_TIMEOUT_SECONDS = 900  # 15 minutes
 CHECK_TIMEOUT_SECONDS = 30
@@ -911,11 +912,14 @@ def _print_dry_run_plan(
 ) -> None:
     label = "PILOT DRY RUN" if pilot else "DRY RUN"
     print(f"UsageNotes compare — {label} (nothing started)")
-    print(f"Task set version: {TASK_SET_VERSION}  ({len(tasks)} tasks, {repeats} repeats, {len(schedule)} total runs)")
+    print(f"Task set version: {TASK_SET_VERSION}  ({len(tasks)} tasks, {repeats} repeat(s), {len(schedule)} total runs)")
     limit_txt = f"{max_allowance_pct:.0f}% allowance"
     if max_runs is not None:
         limit_txt += f", max {max_runs} runs"
     print(f"Stop limit: {limit_txt} (use --run to execute real runs)")
+    print("What this number of tasks can detect:")
+    for line in detectable_lines(len(tasks)):
+        print(f"  {line}")
     print("Tasks:")
     for t in tasks:
         print(f"  - {t['id']} [{t['difficulty']}, ~{t['expected_minutes']}m]: {t['title']}")
@@ -1170,7 +1174,7 @@ def compare_main(argv: list[str]) -> int:
     )
     parser.add_argument("--effort", default=None, help="Default effort level for models that support it")
     parser.add_argument("--tasks", default="", help="Optional comma-separated subset of task ids")
-    parser.add_argument("--repeats", type=int, default=DEFAULT_REPEATS, help="Repeats per task per model (default: 3)")
+    parser.add_argument("--repeats", type=int, default=DEFAULT_REPEATS, help="Repeats per task per model (default: 1)")
     parser.add_argument("--pilot", action="store_true", help="Run 1 short task x 1 repeat to measure a real estimate for the full suite")
     parser.add_argument("--max-allowance-pct", type=float, default=DEFAULT_MAX_ALLOWANCE_PCT, help="Stop when allowance reaches this %% (default: 60)")
     parser.add_argument("--max-runs", type=int, default=None, help="Hard cap on runs (required when a provider has no local allowance %%)")

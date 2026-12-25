@@ -173,7 +173,7 @@ def _pid_alive(pid: int) -> bool:
 class CompareTests(unittest.TestCase):
     def test_tasks_loaded_model_specs_and_claude_unittest_rule(self) -> None:
         tasks = load_tasks()
-        self.assertEqual(len(tasks), 6)
+        self.assertGreaterEqual(len(tasks), 20)
         self.assertEqual(parse_model_spec("claude-brand-new-99")["provider"], "claude")
         self.assertEqual(parse_model_spec("gpt-brand-new-99")["provider"], "codex")
 
@@ -228,7 +228,7 @@ class CompareTests(unittest.TestCase):
                 data_dir=data_dir,
             )
             self.assertEqual(res["mode"], "dry_run")
-            self.assertEqual(res["total_runs"], 18)
+            self.assertEqual(res["total_runs"], 3 * len(load_tasks()))
             self.assertTrue(res["estimate"]["per_model"][0]["is_upper_guess"])
             self.assertIn("upper guess", res["estimate"]["per_model"][0]["basis"].lower())
 

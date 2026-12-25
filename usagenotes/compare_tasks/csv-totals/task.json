@@ -1,0 +1,12 @@
+{
+  "id": "csv-totals",
+  "title": "Total amounts per category",
+  "category": "data_handling",
+  "difficulty": "medium",
+  "expected_minutes": "2-5",
+  "allowed_files": [
+    "totals.py"
+  ],
+  "protected_files": [],
+  "brief": "totals(text) in totals.py reads CSV text with the header 'category,note,cents' and returns a dict of category to the sum of cents (int). Notes may be quoted and contain commas. Blank lines are ignored. It currently fails on real files; fix it."
+}
