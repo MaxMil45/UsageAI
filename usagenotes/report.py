@@ -141,6 +141,7 @@ a { color: var(--accent); }
   .mini-bar { display: none; }
 }
 """
+BASE_CSS = _CSS
 
 
 def _esc(val: Any) -> str:
@@ -366,6 +367,126 @@ def render_html(snapshot: dict[str, Any], notes_stats: dict[str, int] | None = N
     else:
         words_html = f"<div class='note'><strong>Not enough data yet.</strong> {_esc(wd['reason'])}</div>"
 
+    # --- Section: Re-reading & what-if shortening ---
+    rr_all = snapshot.get("rereading") or {}
+    rr_blocks: list[str] = []
+    prov_titles = (
+        ("claude", "Claude"),
+        ("codex", "ChatGPT / Codex"),
+        ("antigravity", "Gemini / Antigravity"),
+    )
+    for pkey, plabel in prov_titles:
+        rr = rr_all.get(pkey) or {}
+        if not rr.get("available"):
+            rr_blocks.append(f"<h3>{_esc(plabel)}</h3><p class='sub'>No step-level token logs in this range.</p>")
+            continue
+
+        ratio_note = (rr.get("ratios") or {}).get("note") or ""
+        share_rows = []
+        for s in rr.get("token_shares") or []:
+            share_rows.append(
+                f"<tr><td>{_esc(s['label'])}</td>"
+                f"<td class='num'>{s['ratio']:.2f}x</td>"
+                f"<td class='num'>{_fmt_toks(int(s['tokens']))}</td>"
+                f"<td class='num'>{s['share_pct']:.1f}%{_mini_bar(s['share_pct'])}</td></tr>"
+            )
+        share_table = (
+            "<div class='table-wrap'><table><thead><tr>"
+            "<th>Token type</th><th class='num'>Ratio</th><th class='num'>Tokens</th><th class='num'>Est. cost share</th>"
+            f"</tr></thead><tbody>{''.join(share_rows)}</tbody></table></div>"
+        )
+
+        size_rows = []
+        for b in rr.get("by_chat_size") or []:
+            size_rows.append(
+                f"<tr><td>{_esc(b['label'])}</td>"
+                f"<td class='num'>{int(b['steps']):,}</td>"
+                f"<td class='num'>{_fmt_toks(int(b['cache_read_tokens']))}</td>"
+                f"<td class='num'>{b['share_pct']:.1f}%{_mini_bar(b['share_pct'])}</td></tr>"
+            )
+        size_table = (
+            "<div class='table-wrap'><table><thead><tr>"
+            "<th>Chat size at step</th><th class='num'>Steps</th><th class='num'>Cache read</th><th class='num'>Share of re-reading</th>"
+            f"</tr></thead><tbody>{''.join(size_rows)}</tbody></table></div>"
+        )
+
+        st_info = rr.get("starting_text") or {}
+        st_line = (
+            f"<p><strong>Starting text (first step of each {_esc(st_info.get('scope', 'chats'))}):</strong> "
+            f"median <strong>{_fmt_toks(int(st_info.get('median_tokens') or 0))}</strong> tokens "
+            f"(range {_fmt_toks(int(st_info.get('min_tokens') or 0))}–{_fmt_toks(int(st_info.get('max_tokens') or 0))}, "
+            f"{int(st_info.get('chats_counted') or 0)} counted) · "
+            f"<strong>{float(st_info.get('share_of_rereading_pct') or 0.0):.1f}%</strong> of all re-reading.</p>"
+            f"<p class='sub'>{_esc(st_info.get('note') or '')}</p>"
+        )
+
+        top_rows = []
+        for c in rr.get("top_chats") or []:
+            top_rows.append(
+                f"<tr><td>{_esc(c['title'])}<br><span class='sub'>{_esc(c['project'])}</span></td>"
+                f"<td class='num'>{int(c['steps']):,}</td>"
+                f"<td class='num'>{_fmt_toks(int(c['max_size']))}</td>"
+                f"<td class='num'>{_fmt_toks(int(c['cache_read_tokens']))}</td>"
+                f"<td class='num'>{c['share_of_rereading_pct']:.1f}%</td></tr>"
+            )
+        top_table = (
+            "<div class='table-wrap'><table><thead><tr>"
+            "<th>Chat title</th><th class='num'>Steps</th><th class='num'>Largest size</th>"
+            "<th class='num'>Cache read</th><th class='num'>Share</th>"
+            f"</tr></thead><tbody>{''.join(top_rows)}</tbody></table></div>"
+            if top_rows
+            else "<p class='sub'>No chats found.</p>"
+        )
+
+        wi_rows = []
+        for w in rr.get("what_if") or []:
+            sav_lo = float(w["savings_low_pct"])
+            sav_hi = float(w["savings_high_pct"])
+            sav_txt = f"{sav_lo:+.1f}% to {sav_hi:+.1f}%"
+            sum_txt = f"{w['summary_cost_low']:.2f}–{w['summary_cost_high']:.2f}"
+            sr_txt = f"{w['summary_reread_low']:.2f}–{w['summary_reread_high']:.2f}"
+            cmp_txt = f"{w['compactions_low']}–{w['compactions_high']}"
+            wi_rows.append(
+                f"<tr><td>{_esc(w['label'])}</td>"
+                f"<td class='num'>{w['baseline_cost']:.2f}</td>"
+                f"<td class='num'>{w['cost_low']:.2f}–{w['cost_high']:.2f}</td>"
+                f"<td class='num'>{_esc(sav_txt)}</td>"
+                f"<td class='num'>{_esc(cmp_txt)}</td>"
+                f"<td class='num'>{_esc(sum_txt)}</td>"
+                f"<td class='num'>{_esc(sr_txt)}</td></tr>"
+            )
+        wi_table = (
+            "<div class='table-wrap'><table><thead><tr>"
+            "<th>Shorten at</th><th class='num'>Actual</th><th class='num'>Est. range</th>"
+            "<th class='num'>Change range</th><th class='num'>Summaries</th>"
+            "<th class='num'>Make summary</th><th class='num'>Re-read summary</th>"
+            f"</tr></thead><tbody>{''.join(wi_rows)}</tbody></table></div>"
+        )
+        split_note = ""
+        if rr.get("has_cache_write") and not rr.get("has_cache_write_split"):
+            split_note = " Cache write is not split into 5-minute and 1-hour in this provider's logs."
+        elif not rr.get("has_cache_write"):
+            split_note = " Cache write tokens are not logged by this provider (shown as 0)."
+
+        rr_blocks.append(
+            f"<div class='tile' style='margin-bottom:12px'>"
+            f"<h3>{_esc(plabel)} ({int(rr['steps']):,} steps across {int(rr['chats'])} chats · {rr['cache_read_share_pct']:.1f}% of est. cost is cache read)</h3>"
+            f"<p class='sub'>{_esc(ratio_note)}{_esc(split_note)}</p>"
+            f"<div class='grid'>"
+            f"<div><h3>Share of estimated cost by token type</h3>{share_table}</div>"
+            f"<div><h3>Re-reading by chat size at that step</h3>{size_table}</div>"
+            f"</div>"
+            f"{st_line}"
+            f"<h3>Top 10 chats with most re-reading</h3>{top_table}"
+            f"<h3>What if chats had been shortened? (units include summaries)</h3>{wi_table}"
+            f"</div>"
+        )
+    wi_method = (rr_all.get("claude") or rr_all.get("codex") or rr_all.get("antigravity") or {}).get("what_if_method") or ""
+    rereading_html = (
+        f"<div class='note'><strong>How the what-if range is calculated:</strong> {_esc(wi_method)}</div>"
+        + "".join(rr_blocks)
+    )
+
     # --- Section: By model and effort (median) ---
     def _fmt_sec(sec: float | None) -> str:
         if sec is None:
@@ -469,27 +590,32 @@ def render_html(snapshot: dict[str, Any], notes_stats: dict[str, int] | None = N
   {gemini_table}
 </section>
 
+<section id="rereading">
+  <h2>3. Re-reading &amp; what-if shortening</h2>
+  {rereading_html}
+</section>
+
 <section id="models">
-  <h2>3. By model and effort (medians)</h2>
+  <h2>4. By model and effort (medians)</h2>
   <div class="note"><strong>Models got different jobs, so this is not a fair test.</strong> New model names work automatically with no code change. Empty cells mean the log does not record that field. Active time uses T3 Code's completed run times when available, otherwise sums gaps of 5 minutes or less between steps (source stored per job in <code>data/jobs.jsonl</code>).</div>
   {models_effort_table}
 </section>
 
 <section id="outcomes">
-  <h2>4. What came out</h2>
+  <h2>5. What came out</h2>
   <div class="note"><strong>A merged PR is not the same as value.</strong> Use <code>python -m usagenotes mark &lt;job_id&gt; useful</code> or <code>not-useful</code> to record what actually helped.</div>
   <p class="sub">{_esc(oc['gh_note'])} Marked so far: {oc['marks_useful']} useful, {oc['marks_not_useful']} not useful.</p>
   {outcomes_table}
 </section>
 
 <section id="words">
-  <h2>5. Words in requests</h2>
+  <h2>6. Words in requests</h2>
   <div class="note"><strong>This does not prove a cause.</strong> Words only appear alongside usage; project size, task difficulty, and thread length matter more.</div>
   {words_html}
 </section>
 
 <section id="notes">
-  <h2>6. Notes &amp; recent jobs</h2>
+  <h2>7. Notes &amp; recent jobs</h2>
   <p class="sub">Plain-English entries are saved in <code>data/notes.md</code>.{_esc(ns_line)} Edited entries are never overwritten.</p>
   <div class="table-wrap">
     <table>

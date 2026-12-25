@@ -1,0 +1,10 @@
+{
+  "id": "refactor-config-loader",
+  "title": "Refactor duplicated config loader safely",
+  "category": "careful_refactor",
+  "difficulty": "hard",
+  "expected_minutes": "12-15",
+  "allowed_files": ["config_loader.py"],
+  "protected_files": ["test_config.py"],
+  "brief": "Refactor load_config in config_loader.py to remove duplication and keep helper functions short and clear (aim for no function longer than 40 lines). Preserve exact precedence (env > local > profile > base), keep falsy values (0, False, empty string), preserve exact return types and ValueError messages. Do not modify test_config.py. Return a short summary."
+}

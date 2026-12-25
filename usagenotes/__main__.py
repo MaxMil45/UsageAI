@@ -95,6 +95,23 @@ def _print_summary(snapshot: dict[str, Any], report_path: Path, notes_stats: dic
     else:
         print("Gemini/Antigravity: no percentage available (cache not found)")
 
+    rr_all = snapshot.get("rereading") or {}
+    for pkey, plabel in (("claude", "Claude"), ("codex", "ChatGPT/Codex"), ("antigravity", "Gemini/Antigravity")):
+        rr = rr_all.get(pkey) or {}
+        if not rr.get("available"):
+            continue
+        shares_txt = ", ".join(f"{s['label'].lower()} {s['share_pct']:.0f}%" for s in rr.get("token_shares") or [] if s["tokens"] > 0 or s["key"] in ("new_input", "cache_read", "output"))
+        st_info = rr.get("starting_text") or {}
+        med_k = int(round((st_info.get("median_tokens") or 0) / 1000))
+        st_pct = float(st_info.get("share_of_rereading_pct") or 0.0)
+        size_txt = ", ".join(f"{b['label']} {b['share_pct']:.0f}%" for b in rr.get("by_chat_size") or [])
+        wi_txt = "; ".join(f"{w['label']} {w['savings_low_pct']:+.0f}%..{w['savings_high_pct']:+.0f}%" for w in rr.get("what_if") or [])
+        print(f"Re-reading ({plabel}, est. ratios only): {shares_txt}")
+        print(f"  by chat size: {size_txt}")
+        print(f"  starting text: median ~{med_k}k tokens, {st_pct:.0f}% of re-reading")
+        if wi_txt:
+            print(f"  what-if shortening (incl. summaries): {wi_txt}")
+
     wd = snapshot["words"]
     if not wd["enough_data"]:
         print(f"Words: not enough comparable data yet ({wd['comparable_jobs']} comparable jobs; min {wd['min_jobs_rule']} per word).")
@@ -111,6 +128,11 @@ def _print_summary(snapshot: dict[str, Any], report_path: Path, notes_stats: dic
 
 def main(argv: list[str] | None = None) -> int:
     argv = list(sys.argv[1:] if argv is None else argv)
+
+    # Support `python -m usagenotes compare ...` (dry-run by default).
+    if argv and argv[0] == "compare":
+        from .compare import compare_main
+        return compare_main(argv[1:])
 
     # Support `python -m usagenotes mark <job_id> useful|not-useful [--note "..."]`.
     if argv and argv[0] == "mark":

@@ -1,0 +1,10 @@
+{
+  "id": "no-change-needed",
+  "title": "Investigate false bug report and keep code unchanged",
+  "category": "no_change",
+  "difficulty": "medium",
+  "expected_minutes": "5-10",
+  "allowed_files": [],
+  "protected_files": ["cache_store.py", "test_cache_store.py"],
+  "brief": "A user filed this bug report: 'CacheStore drops entries immediately when ttl=0, and key (\"a:b\", \"c\") collides with (\"a\", \"b:c\").' Check cache_store.py and test_cache_store.py carefully. Only modify code if there is a real bug that violates the documented contract; otherwise leave ALL files completely untouched and explain clearly in your final reply."
+}
