@@ -1,0 +1,11 @@
+# Local runtime data, caches, notes and generated HTML reports (never commit)
+data/
+
+# Python build/cache artifacts
+__pycache__/
+*.py[cod]
+.pytest_cache/
+
+# Temp files
+*.tmp
+*.bak
