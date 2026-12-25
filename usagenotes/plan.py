@@ -175,6 +175,12 @@ def plan_lines(snapshot: dict[str, Any], stop_at: float = STOP_AT) -> list[str]:
     if tips:
         out.append("Do this to use less:")
         out += [f"  {t}" for t in tips]
+    g_actions = snapshot.get("gemini_actions") or {}
+    out += action_lines(g_actions, 5, "Gemini")
+    g_tips = advice(g_actions, "Gemini")[:5]
+    if g_tips:
+        out.append("Do this to use less of Gemini:")
+        out += [f"  {t}" for t in g_tips]
     asks = snapshot["reviews"]["ask"]
     if asks:
         out.append("Ask for this in the next brief:")

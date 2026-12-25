@@ -11,7 +11,7 @@ import webbrowser
 from pathlib import Path
 from typing import Any
 
-from .actions import action_lines, advice, load_actions
+from .actions import action_lines, advice, load_actions, load_gemini_actions
 from .analyze import build_snapshot, exportable_job_record
 from .cache import atomic_write_json, atomic_write_text, load_cache, save_cache
 from .gh_prs import load_merged_prs
@@ -85,6 +85,11 @@ def _print_summary(snapshot: dict[str, Any], report_path: Path, notes_stats: dic
     for line in advice(snapshot["actions"]):
         print(f"Do: {line}")
     for line in action_lines(snapshot["actions"]):
+        print(line)
+    g_actions = snapshot.get("gemini_actions") or {}
+    for line in advice(g_actions, "Gemini"):
+        print(f"Do (Gemini): {line}")
+    for line in action_lines(g_actions, provider="Gemini"):
         print(line)
     for line in job_cost_lines(snapshot["job_costs"]):
         print(line)
@@ -243,6 +248,7 @@ def load_snapshot(
     if include_reviews:
         snapshot["reviews"] = summarize(load_reviews(args.data_dir))
     snapshot["actions"] = load_actions(args.claude_dir, args.data_dir, now, args.days)
+    snapshot["gemini_actions"] = load_gemini_actions(args.gemini_dir, args.t3_dir, args.data_dir, now, args.days)
     snapshot["plan"] = build_plan(
         snapshot,
         {
