@@ -347,6 +347,7 @@ def parse_claude_file(file_path: Path, claude_projects_dir: Path, cutoff_ts: flo
                     cc_5m,
                     cc_1h,
                     effort,
+                    file_path.stem if is_subagent else parent_session,
                 ]
 
     for mid, rec in msgs.items():
@@ -506,6 +507,7 @@ def load_claude_data(
                     "cc_5m": int(rec[10]) if len(rec) > 10 else 0,
                     "cc_1h": int(rec[11]) if len(rec) > 11 else 0,
                     "effort": rec[12] if len(rec) > 12 and rec[12] else None,
+                    "stream_id": str(rec[13]) if len(rec) > 13 and rec[13] else sid,
                 }
             )
 
@@ -847,7 +849,7 @@ def load_antigravity_data(t3_dir: Path, now: float, lookback_days: int = 30) -> 
     """Read T3 Code's Gemini/Antigravity summary and row caches (read-only).
 
     Deduplicates rows in `usage-antigravity-cache-v1.json` by row[8] (dedup key).
-    No percentage limit exists locally for Gemini; returns tokens and API-equivalent estimate.
+    These files hold no percentage (T3 Code's usage page shows one); returns tokens and API-equivalent estimate.
     """
     summary_path = t3_dir / "usage-summary-cache-v1.json"
     ag_path = t3_dir / "usage-antigravity-cache-v1.json"
@@ -862,6 +864,7 @@ def load_antigravity_data(t3_dir: Path, now: float, lookback_days: int = 30) -> 
         "tokens_period": {"input": 0, "cache_read": 0, "cache_create": 0, "output": 0, "reasoning": 0},
         "by_model": {},
         "by_session": {},
+        "steps": [],
     }
 
     if summary_path.exists():
@@ -898,6 +901,7 @@ def load_antigravity_data(t3_dir: Path, now: float, lookback_days: int = 30) -> 
             cutoff_5h_ms = (now - 5 * HOUR) * 1000.0
             by_model: dict[str, dict[str, int]] = {}
             by_session: dict[str, dict[str, Any]] = {}
+            steps: list[list[Any]] = []
 
             for db_val in dbs.values():
                 if not isinstance(db_val, dict):
@@ -990,12 +994,14 @@ def load_antigravity_data(t3_dir: Path, now: float, lookback_days: int = 30) -> 
                         sb["first_ts"] = ts_s
                     if ts_s > sb["last_ts"]:
                         sb["last_ts"] = ts_s
+                    steps.append([ts_s, sess_full, model, inp, cr, cc, out_tok])
 
             for sb in by_session.values():
                 sb["model"] = sb["models"].most_common(1)[0][0] if sb["models"] else "unknown"
                 del sb["models"]
             out["by_model"] = by_model
             out["by_session"] = by_session
+            out["steps"] = steps
             out["available"] = True
         except (OSError, ValueError):
             pass

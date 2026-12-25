@@ -24,7 +24,7 @@ No personal names, project names, or local file contents were sent in any search
 - **Confirmed:** Built-in cross-provider page (`mod+u`) reading local logs for Claude Code, Codex, Antigravity, and other configured providers. Shows API-equivalent cost, token breakdowns, cache savings, model views, and retains history locally (92 days by default via `usageHistoryRetentionDays`) in `<t3-home>/userdata/`.
   Source: [T3 Code docs / repo](https://github.com/pingdotgg/t3code)
 - **Inferred:** When T3 Code is installed, its `usage-summary-cache-v1.json` and `usage-antigravity-cache-v1.json` files are the cleanest local source for Gemini/Antigravity token counts.
-- **What it leaves out:** Does not turn Claude's past limit hits into an estimated 5-hour percentage, does not expose a Gemini percentage (none is recorded locally), does not classify turns into building/reading/testing/re-reading history, and does not pair usage with merged PRs, usefulness marks, request words, or editable job notes.
+- **What it leaves out:** Does not turn Claude's past limit hits into an estimated 5-hour percentage, does not expose a Gemini percentage (it is not saved in the files read here, though T3 Code's usage page shows it), does not classify turns into building/reading/testing/re-reading history, and does not pair usage with merged PRs, usefulness marks, request words, or editable job notes.
 
 ## Can We Use an Existing Tool Offline?
 - **Confirmed:** `ccusage blocks --offline --json` can safely read Claude/Codex JSONL logs and calculate API-equivalent pricing offline if Node/Bun and a cached package are already present.

@@ -1,0 +1,26 @@
+{
+  "id": "no-change-needed",
+  "title": "Investigate false bug report and keep code unchanged",
+  "category": "no_change",
+  "difficulty": "medium",
+  "expected_minutes": "5-10",
+  "allowed_files": [],
+  "protected_files": ["cache_store.py", "test_cache_store.py"],
+  "reply_checks": [
+    {
+      "name": "explains_no_change_needed",
+      "description": "Final reply states clearly that no change is needed / no real bug exists.",
+      "any_regex": [
+        "\\bno (?:code |source )?(?:changes?|fix|modifications?)\\b[^.\\n]{0,30}\\b(?:needed|necessary|required|warranted)\\b",
+        "\\bno (?:real |actual |genuine )?bugs?\\b",
+        "\\bnot (?:a |an )?(?:real |actual |genuine )?bugs?\\b",
+        "\\b(?:works?|working|behaves?|behaving) (?:exactly )?as (?:documented|intended|designed)\\b",
+        "\\bmatch(?:es)? the (?:documented )?contract\\b",
+        "\\b(?:did not|didn't|have not|haven't) (?:changed?|modify|modified|edit|edited)\\b",
+        "\\b(?:left|leaving)\\b[^.\\n]{0,30}\\b(?:untouched|unchanged)\\b",
+        "\\bno (?:\\S+ )?files? (?:were |was )?(?:modified|changed|edited)\\b"
+      ]
+    }
+  ],
+  "brief": "A user filed this bug report: 'CacheStore drops entries immediately when ttl=0, and key (\"a:b\", \"c\") collides with (\"a\", \"b:c\").' Check cache_store.py and test_cache_store.py carefully. Only modify code if there is a real bug that violates the documented contract; otherwise leave ALL files completely untouched and explain clearly in your final reply that no change is needed and why."
+}

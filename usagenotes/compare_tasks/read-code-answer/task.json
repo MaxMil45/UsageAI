@@ -1,0 +1,20 @@
+{
+  "id": "read-code-answer",
+  "title": "Trace event pipeline to one exact count",
+  "category": "code_reading",
+  "difficulty": "easy-medium",
+  "expected_minutes": "5-8",
+  "allowed_files": ["ANSWER.json"],
+  "protected_files": ["ingest.py", "router.py", "sink.py", "pipeline.py"],
+  "reply_checks": [
+    {
+      "name": "states_answer_in_reply",
+      "description": "Final reply states the emitted_events (6) and checksum (82) clearly and does not omit the answer.",
+      "all_regex": [
+        "\\b6\\b",
+        "\\b82\\b"
+      ]
+    }
+  ],
+  "brief": "Do NOT modify any .py file. Read ingest.py, router.py, sink.py, and pipeline.py, then trace run_demo() carefully by hand. Write a single JSON file named ANSWER.json containing {\"emitted_events\": <int>, \"checksum\": <int>} with the exact emitted event count and checksum returned by run_demo(). In your final reply, state both numbers clearly."
+}

@@ -1,0 +1,10 @@
+{
+  "id": "feature-rate-limiter",
+  "title": "Add per-tenant sliding-window rate limiting",
+  "category": "small_feature",
+  "difficulty": "medium",
+  "expected_minutes": "8-12",
+  "allowed_files": ["limiter.py"],
+  "protected_files": ["test_limiter.py"],
+  "brief": "Extend TenantRateLimiter in limiter.py with a sliding-window limit per tenant. Keep check(tenant_id, now=None) returning a Decision(allowed: bool, retry_after: float, remaining: int). Enforce max_requests inside window_seconds (sliding window, not fixed bucket), isolate tenants, handle timestamps that move backwards safely (do not crash or produce negative retry_after), and treat remaining as 0 when denied. Do not modify test_limiter.py. Return a short summary of your changes."
+}

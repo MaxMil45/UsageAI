@@ -1,0 +1,10 @@
+{
+  "id": "bug-dag-scheduler",
+  "title": "Fix cycle detection and retry state in job graph runner",
+  "category": "bug_edge_cases",
+  "difficulty": "hard",
+  "expected_minutes": "10-15",
+  "allowed_files": ["graph.py", "runner.py"],
+  "protected_files": ["test_runner.py"],
+  "brief": "The job graph runner passes test_runner.py but fails on certain diamonds, cycles, and retried jobs. Find and fix the bugs in graph.py and runner.py without modifying test_runner.py. Contract: detect_cycle returns True iff a directed cycle (including self-cycle) exists, without rejecting diamonds. run_graph retries failed jobs up to max_retries additional times; if a job succeeds on retry, downstream jobs run normally; if a job permanently fails, its direct and transitive downstream jobs are marked 'skipped' while independent branches still run. Return a short summary."
+}

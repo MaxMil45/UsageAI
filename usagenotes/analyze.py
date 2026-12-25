@@ -9,6 +9,8 @@ from typing import Any
 
 from .classify import KIND_RULES, KINDS
 from .privacy import BRIEF_BOILERPLATE_WORDS, is_scratch_project
+from .readings import claude_steps, current_state, gemini_steps
+from .reread import analyze_rereading
 
 HOUR = 3600
 MIN_JOBS_PER_WORD = 8
@@ -427,6 +429,11 @@ def analyze_now(
     }
 
     return {
+        "readings": {
+            "claude": current_state(claude_data.get("readings") or [], claude_steps(claude_data), now),
+            "codex": current_state(codex_data.get("readings") or [], [], now),
+            "gemini": current_state(gemini_data.get("readings") or [], gemini_steps(gemini_data), now),
+        },
         "codex": codex_windows,
         "claude": claude_now,
         "gemini": gemini_now,
@@ -1219,10 +1226,18 @@ def build_snapshot(
                 relabeled.append(it)
         return relabeled
 
+    relabeled_claude_period = _relabel(claude_period_msgs)
+    relabeled_codex_period = _relabel(codex_period_recs)
     claude_win_bd = _breakdown_claude(_relabel(claude_win_msgs))
-    claude_period_bd = _breakdown_claude(_relabel(claude_period_msgs))
-    codex_period_bd = _breakdown_codex(_relabel(codex_period_recs))
+    claude_period_bd = _breakdown_claude(relabeled_claude_period)
+    codex_period_bd = _breakdown_codex(relabeled_codex_period)
     gemini_period_bd = _breakdown_gemini(gemini_data)
+    rereading = analyze_rereading(
+        claude_msgs=relabeled_claude_period,
+        codex_recs=relabeled_codex_period,
+        gemini_data=gemini_data,
+        job_by_sess=job_by_sess,
+    )
 
     models_effort = analyze_models_effort(jobs)
     exclude_names = {str(j["project"]) for j in jobs if j.get("project")} | set((t3_meta or {}).get("project_names") or [])
@@ -1242,6 +1257,7 @@ def build_snapshot(
             "gemini_period": gemini_period_bd,
         },
         "models_effort": models_effort,
+        "rereading": rereading,
         "outcomes": outcomes,
         "words": words,
         "jobs": jobs,
