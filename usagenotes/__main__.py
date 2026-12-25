@@ -1,0 +1,198 @@
+"""Command-line entry point for UsageNotes (`python -m usagenotes`)."""
+
+from __future__ import annotations
+
+import argparse
+import datetime as dt
+import json
+import sys
+import time
+import webbrowser
+from pathlib import Path
+from typing import Any
+
+from .analyze import build_snapshot, exportable_job_record
+from .cache import atomic_write_json, atomic_write_text, load_cache, save_cache
+from .gh_prs import load_merged_prs
+from .notes import update_notes
+from .parsers import load_antigravity_data, load_claude_data, load_codex_data
+from .privacy import sanitize_label
+from .report import write_report
+
+DEFAULT_ROOT = Path(__file__).resolve().parent.parent
+
+
+def _parse_now(raw: str | None) -> float:
+    if not raw:
+        return time.time()
+    try:
+        return float(raw)
+    except ValueError:
+        return dt.datetime.fromisoformat(raw.replace("Z", "+00:00")).timestamp()
+
+
+def _load_marks(data_dir: Path) -> dict[str, Any]:
+    path = data_dir / "marks.json"
+    if not path.exists():
+        return {}
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+        return data if isinstance(data, dict) else {}
+    except (OSError, ValueError):
+        return {}
+
+
+def _save_mark(data_dir: Path, job_id: str, verdict: str, note: str | None, now: float) -> None:
+    marks = _load_marks(data_dir)
+    marks[job_id] = {
+        "verdict": verdict,
+        "note": sanitize_label(note, fallback="", max_len=140) if note else "",
+        "marked_at": dt.datetime.fromtimestamp(now).strftime("%Y-%m-%d %H:%M"),
+    }
+    atomic_write_json(data_dir / "marks.json", marks)
+
+
+def _print_summary(snapshot: dict[str, Any], report_path: Path, notes_stats: dict[str, int] | None, elapsed: float) -> None:
+    now_info = snapshot["now"]
+    print("UsageNotes summary")
+    print("------------------")
+    for w in now_info["codex"]:
+        tag = " [NEAR LIMIT >=80%]" if w["level"] == "danger" else (" [HEADS UP >=60%]" if w["level"] == "warn" else "")
+        print(f"ChatGPT {w['label']}: {w['used_pct']:.0f}% used, resets {w['resets_text']} ({w['resets_in']}){tag}")
+        print(f"  pace: {w['pace_text']}")
+    if not now_info["codex"]:
+        print("ChatGPT: no rate-limit log found")
+
+    c = now_info["claude"]
+    if c["active"]:
+        tag = " [NEAR LIMIT >=80%]" if c["level"] == "danger" else (" [HEADS UP >=60%]" if c["level"] == "warn" else "")
+        if c["pct_high"] is not None:
+            print(
+                f"Claude 5 hours (estimate): ~{c['pct_low']:.0f}-{c['pct_high']:.0f}% "
+                f"({c['used_units']:.1f} units since {c['start_text']}, ends {c['resets_text']}){tag}"
+            )
+            print(f"  pace: {c['pace_text']}")
+        else:
+            print(f"Claude 5 hours (estimate): {c['used_units']:.1f} units since {c['start_text']}, ends {c['resets_text']} (no earlier limit hit)")
+        print("  note: leaves out claude.ai web/desktop chats")
+        cw_threads = snapshot["where"]["claude_window"].get("by_thread") or []
+        if cw_threads:
+            top = ", ".join(f"{t['title'][:20]} {t['pct']:.0f}%" for t in cw_threads[:5])
+            print(f"  this window: {top}")
+    else:
+        print("Claude 5 hours (estimate): no window running, nothing used")
+
+    g = now_info["gemini"]
+    if g["available"]:
+        t5 = g["tokens_5h"]
+        tp = g["tokens_period"]
+        print(
+            f"Gemini/Antigravity: no percentage available locally "
+            f"(5h: {t5.get('input',0)+t5.get('output',0):,} in/out, {t5.get('cache_read',0):,} cached; "
+            f"{snapshot['lookback_days']}d: {tp.get('input',0)+tp.get('output',0):,} in/out)"
+        )
+    else:
+        print("Gemini/Antigravity: no percentage available (cache not found)")
+
+    wd = snapshot["words"]
+    if not wd["enough_data"]:
+        print(f"Words: not enough comparable data yet ({wd['comparable_jobs']} comparable jobs; min {wd['min_jobs_rule']} per word).")
+    else:
+        print(f"Words: {len(wd['higher'])} higher / {len(wd['lower'])} lower (min {wd['min_jobs_rule']} jobs; not proof of a cause).")
+
+    if notes_stats is not None:
+        print(
+            f"Notes: +{notes_stats['added']} new, {notes_stats['updated']} updated, "
+            f"{notes_stats['kept_edited']} user-edited kept."
+        )
+    print(f"Report: {report_path}  ({elapsed:.2f}s)")
+
+
+def main(argv: list[str] | None = None) -> int:
+    argv = list(sys.argv[1:] if argv is None else argv)
+
+    # Support `python -m usagenotes mark <job_id> useful|not-useful [--note "..."]`.
+    if argv and argv[0] == "mark":
+        mp = argparse.ArgumentParser(prog="python -m usagenotes mark")
+        mp.add_argument("job_id")
+        mp.add_argument("verdict", choices=["useful", "not-useful"])
+        mp.add_argument("--note", default="")
+        mp.add_argument("--data-dir", type=Path, default=DEFAULT_ROOT / "data")
+        mp.add_argument("--now", default=None)
+        margs = mp.parse_args(argv[1:])
+        margs.data_dir.mkdir(parents=True, exist_ok=True)
+        _save_mark(margs.data_dir, margs.job_id, margs.verdict, margs.note, _parse_now(margs.now))
+        print(f"Marked {margs.job_id} as {margs.verdict}.")
+        return 0
+
+    parser = argparse.ArgumentParser(
+        prog="python -m usagenotes",
+        description="Local AI allowance & token usage monitor (read-only, private).",
+    )
+    parser.add_argument("--days", type=int, default=30, help="Lookback window in days (default: 30)")
+    parser.add_argument("--no-gh", action="store_true", help="Skip read-only GitHub PR lookup via `gh`")
+    parser.add_argument("--no-notes", action="store_true", help="Skip updating data/notes.md")
+    parser.add_argument("--open", action="store_true", help="Open data/report.html in your browser")
+    parser.add_argument("--json", action="store_true", help="Print JSON summary instead of plain text")
+    parser.add_argument("--data-dir", type=Path, default=DEFAULT_ROOT / "data")
+    home = Path.home()
+    parser.add_argument("--claude-dir", type=Path, default=home / ".claude" / "projects")
+    parser.add_argument("--codex-dir", type=Path, default=home / ".codex")
+    parser.add_argument("--t3-dir", type=Path, default=home / ".t3" / "userdata")
+    parser.add_argument("--now", default=None, help=argparse.SUPPRESS)
+    args = parser.parse_args(argv)
+
+    t0 = time.perf_counter()
+    now = _parse_now(args.now)
+    args.data_dir.mkdir(parents=True, exist_ok=True)
+    cache_path = args.data_dir / "cache.json"
+    cache = load_cache(cache_path)
+
+    claude_data = load_claude_data(args.claude_dir, cache, now, lookback_days=args.days)
+    codex_data = load_codex_data(args.codex_dir, cache, now, lookback_days=args.days)
+    gemini_data = load_antigravity_data(args.t3_dir, now, lookback_days=args.days)
+    save_cache(cache_path, cache)
+
+    merged_prs = load_merged_prs(
+        data_dir=args.data_dir,
+        since_ts=now - args.days * 86400,
+        known_repos=set(claude_data.get("pr_repos") or []),
+        enabled=not args.no_gh,
+        now=now,
+    )
+    marks = _load_marks(args.data_dir)
+
+    snapshot = build_snapshot(
+        claude_data=claude_data,
+        codex_data=codex_data,
+        gemini_data=gemini_data,
+        merged_prs=merged_prs,
+        marks=marks,
+        now=now,
+        lookback_days=args.days,
+    )
+
+    # Write per-job records (data/jobs.jsonl) for future model comparisons.
+    jobs_lines = [json.dumps(exportable_job_record(j), ensure_ascii=False) for j in snapshot["jobs"]]
+    atomic_write_text(args.data_dir / "jobs.jsonl", ("\n".join(jobs_lines) + "\n") if jobs_lines else "")
+
+    notes_stats = None if args.no_notes else update_notes(args.data_dir, snapshot["jobs"])
+    report_path = write_report(args.data_dir, snapshot, notes_stats)
+    elapsed = time.perf_counter() - t0
+
+    if args.json:
+        # Omit word dicts from raw JSON dump to keep output compact.
+        compact = dict(snapshot)
+        compact["jobs"] = [{k: v for k, v in j.items() if k != "words"} for j in snapshot["jobs"]]
+        print(json.dumps(compact, indent=2))
+    else:
+        _print_summary(snapshot, report_path, notes_stats, elapsed)
+
+    if args.open:
+        webbrowser.open(report_path.resolve().as_uri())
+
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

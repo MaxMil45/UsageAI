@@ -1,0 +1,514 @@
+"""Self-contained offline HTML report writer (light & dark, narrow-width friendly)."""
+
+from __future__ import annotations
+
+import html
+from pathlib import Path
+from typing import Any
+
+from .cache import atomic_write_text
+
+_CSS = """
+:root {
+  --bg: #f7f8fa;
+  --card: #ffffff;
+  --text: #1b222c;
+  --muted: #5a6575;
+  --border: #dfe4ec;
+  --accent: #2563eb;
+  --track: #e9edf3;
+  --ok: #15803d;
+  --warn: #b45309;
+  --warn-bg: #fef3c7;
+  --danger: #b91c1c;
+  --danger-bg: #fee2e2;
+  --note-bg: #f1f5f9;
+}
+@media (prefers-color-scheme: dark) {
+  :root {
+    --bg: #0f141b;
+    --card: #171e27;
+    --text: #e6ecf3;
+    --muted: #98a6b8;
+    --border: #2a3444;
+    --accent: #60a5fa;
+    --track: #263041;
+    --ok: #4ade80;
+    --warn: #fbbf24;
+    --warn-bg: #3b2a08;
+    --danger: #f87171;
+    --danger-bg: #3f1414;
+    --note-bg: #1e2836;
+  }
+}
+* { box-sizing: border-box; }
+body {
+  margin: 0;
+  padding: 16px;
+  font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+  background: var(--bg);
+  color: var(--text);
+  line-height: 1.45;
+  font-size: 15px;
+}
+.wrap { max-width: 980px; margin: 0 auto; }
+header { margin-bottom: 18px; }
+h1 { margin: 0 0 4px; font-size: 1.55rem; }
+h2 { margin: 0 0 10px; font-size: 1.15rem; }
+h3 { margin: 14px 0 6px; font-size: 0.98rem; color: var(--muted); }
+p { margin: 6px 0; }
+.sub { color: var(--muted); font-size: 0.9rem; }
+section {
+  background: var(--card);
+  border: 1px solid var(--border);
+  border-radius: 10px;
+  padding: 16px;
+  margin-bottom: 14px;
+}
+.grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(230px, 1fr));
+  gap: 12px;
+}
+.tile {
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  padding: 12px;
+}
+.big { font-size: 1.4rem; font-weight: 700; margin: 4px 0; }
+.badge {
+  display: inline-block;
+  font-size: 0.75rem;
+  font-weight: 600;
+  padding: 2px 7px;
+  border-radius: 99px;
+  margin-left: 6px;
+  vertical-align: middle;
+}
+.badge.ok { color: var(--ok); border: 1px solid var(--ok); }
+.badge.warn { color: var(--warn); background: var(--warn-bg); border: 1px solid var(--warn); }
+.badge.danger { color: var(--danger); background: var(--danger-bg); border: 1px solid var(--danger); }
+.badge.neutral { color: var(--muted); border: 1px solid var(--border); }
+.bar {
+  height: 10px;
+  background: var(--track);
+  border-radius: 99px;
+  overflow: hidden;
+  margin: 6px 0;
+}
+.fill { height: 100%; background: var(--accent); border-radius: 99px; }
+.fill.warn { background: var(--warn); }
+.fill.danger { background: var(--danger); }
+.fill.ok { background: var(--ok); }
+.note {
+  background: var(--note-bg);
+  border-left: 3px solid var(--accent);
+  padding: 8px 10px;
+  border-radius: 4px;
+  font-size: 0.88rem;
+  color: var(--text);
+  margin: 8px 0;
+}
+.table-wrap { overflow-x: auto; -webkit-overflow-scrolling: touch; }
+table { width: 100%; border-collapse: collapse; font-size: 0.9rem; }
+th, td { text-align: left; padding: 6px 8px; border-bottom: 1px solid var(--border); vertical-align: top; }
+th { color: var(--muted); font-weight: 600; font-size: 0.82rem; white-space: nowrap; }
+td.num, th.num { text-align: right; white-space: nowrap; }
+.mini-bar {
+  display: inline-block;
+  width: 64px;
+  height: 7px;
+  background: var(--track);
+  border-radius: 99px;
+  overflow: hidden;
+  vertical-align: middle;
+  margin-left: 6px;
+}
+.mini-bar > span { display: block; height: 100%; background: var(--accent); }
+ul.compact { margin: 6px 0; padding-left: 18px; font-size: 0.88rem; }
+code {
+  font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+  font-size: 0.85em;
+  background: var(--track);
+  padding: 1px 4px;
+  border-radius: 4px;
+}
+footer { color: var(--muted); font-size: 0.82rem; text-align: center; padding: 8px 0 18px; }
+a { color: var(--accent); }
+@media (max-width: 520px) {
+  body { padding: 10px; font-size: 14px; }
+  section { padding: 12px; }
+  .mini-bar { display: none; }
+}
+"""
+
+
+def _esc(val: Any) -> str:
+    return html.escape(str(val if val is not None else ""), quote=True)
+
+
+def _fmt_toks(n: int) -> str:
+    if n >= 1_000_000_000:
+        return f"{n / 1e9:.2f}B"
+    if n >= 1_000_000:
+        return f"{n / 1e6:.1f}M"
+    if n >= 1_000:
+        return f"{n / 1e3:.0f}k"
+    return str(n)
+
+
+def _badge(level: str) -> str:
+    if level == "danger":
+        return '<span class="badge danger">80%+ Near limit</span>'
+    if level == "warn":
+        return '<span class="badge warn">60%+ Heads up</span>'
+    if level == "ok":
+        return '<span class="badge ok">OK</span>'
+    return '<span class="badge neutral">No %</span>'
+
+
+def _bar(pct: float | None, level: str = "") -> str:
+    w = max(0.0, min(100.0, float(pct or 0.0)))
+    cls = f"fill {level}" if level in ("ok", "warn", "danger") else "fill"
+    return f'<div class="bar"><div class="{cls}" style="width:{w:.1f}%"></div></div>'
+
+
+def _mini_bar(pct: float) -> str:
+    w = max(0.0, min(100.0, float(pct)))
+    return f'<span class="mini-bar"><span style="width:{w:.1f}%"></span></span>'
+
+
+def _render_simple_table(title: str, rows: list[dict[str, Any]], unit_label: str) -> str:
+    if not rows:
+        return f"<h3>{_esc(title)}</h3><p class='sub'>No data in this range.</p>"
+    body = []
+    for r in rows:
+        body.append(
+            f"<tr><td>{_esc(r['key'])}</td>"
+            f"<td class='num'>{r['value']:.2f} {_esc(unit_label)}</td>"
+            f"<td class='num'>{r['pct']:.0f}%{_mini_bar(r['pct'])}</td></tr>"
+        )
+    return (
+        f"<h3>{_esc(title)}</h3>"
+        f"<div class='table-wrap'><table><thead><tr><th>Name</th><th class='num'>Used</th><th class='num'>Share</th></tr></thead>"
+        f"<tbody>{''.join(body)}</tbody></table></div>"
+    )
+
+
+def _render_thread_table(title: str, rows: list[dict[str, Any]], unit_label: str) -> str:
+    if not rows:
+        return f"<h3>{_esc(title)}</h3><p class='sub'>No threads in this range.</p>"
+    body = []
+    for r in rows:
+        body.append(
+            f"<tr><td>{_esc(r['title'])}<br><span class='sub'>{_esc(r['project'])}</span></td>"
+            f"<td class='num'>{r['value']:.2f} {_esc(unit_label)}</td>"
+            f"<td class='num'>{r['pct']:.0f}%{_mini_bar(r['pct'])}</td></tr>"
+        )
+    return (
+        f"<h3>{_esc(title)}</h3>"
+        f"<div class='table-wrap'><table><thead><tr><th>Thread</th><th class='num'>Used</th><th class='num'>Share</th></tr></thead>"
+        f"<tbody>{''.join(body)}</tbody></table></div>"
+    )
+
+
+def render_html(snapshot: dict[str, Any], notes_stats: dict[str, int] | None = None) -> str:
+    now_info = snapshot["now"]
+    days = snapshot["lookback_days"]
+
+    # --- Section: Now ---
+    tiles: list[str] = []
+    for w in now_info["codex"]:
+        pct_text = f"{w['used_pct']:.0f}%" if w["active"] else "0%"
+        tiles.append(
+            f"<div class='tile'>"
+            f"<div><strong>ChatGPT { _esc(w['label']) }</strong>{_badge(w['level'])}</div>"
+            f"<div class='big'>{pct_text}</div>"
+            f"{_bar(w['used_pct'], w['level'])}"
+            f"<p class='sub'>Resets {_esc(w['resets_text'])} ({_esc(w['resets_in'])}) · read {_esc(w['read_text'])}</p>"
+            f"<p>{_esc(w['pace_text'])}</p>"
+            f"</div>"
+        )
+    if not now_info["codex"]:
+        tiles.append(
+            "<div class='tile'><div><strong>ChatGPT / Codex</strong>"
+            "<span class='badge neutral'>No log</span></div>"
+            "<p class='sub'>No Codex rate-limit log found on this computer.</p></div>"
+        )
+
+    c = now_info["claude"]
+    if c["active"]:
+        if c["pct_high"] is not None:
+            pct_line = f"~{c['pct_low']:.0f}–{c['pct_high']:.0f}%"
+            bar_pct = c["pct_high"]
+            hits_note = "Earlier limits: " + ", ".join(f"{x:.1f}" for x in c["limit_hits"])
+        else:
+            pct_line = f"{c['used_units']:.1f} units"
+            bar_pct = 0.0
+            hits_note = "No earlier limit hit recorded."
+        tiles.append(
+            f"<div class='tile'>"
+            f"<div><strong>Claude 5 hours</strong>{_badge(c['level'])}</div>"
+            f"<div class='big'>{_esc(pct_line)}</div>"
+            f"{_bar(bar_pct, c['level'])}"
+            f"<p class='sub'><strong>Estimate only.</strong> Leaves out claude.ai web/desktop chats. {c['used_units']:.1f} units since {_esc(c['start_text'])} · ends {_esc(c['resets_text'])} ({_esc(c['resets_in'])}).</p>"
+            f"<p>{_esc(c['pace_text'])}</p>"
+            f"<p class='sub'>{_esc(hits_note)}</p>"
+            f"</div>"
+        )
+    else:
+        tiles.append(
+            "<div class='tile'><div><strong>Claude 5 hours</strong>"
+            "<span class='badge ok'>Idle</span></div>"
+            "<div class='big'>0%</div>"
+            "<p class='sub'><strong>Estimate only.</strong> No 5-hour window running right now. Leaves out claude.ai web/desktop chats.</p></div>"
+        )
+
+    g = now_info["gemini"]
+    if g["available"]:
+        t5 = g["tokens_5h"]
+        tp = g["tokens_period"]
+        cost_txt = f" · ~${g['summary_cost_usd']:.2f} API-equiv ({_esc(g['summary_days'])})" if g.get("summary_cost_usd") is not None else ""
+        tiles.append(
+            f"<div class='tile'>"
+            f"<div><strong>Gemini / Antigravity</strong><span class='badge neutral'>No %</span></div>"
+            f"<div class='big'>No percentage</div>"
+            f"<p class='sub'>No allowance percentage is saved locally for Gemini. From T3 Code cache.</p>"
+            f"<p>Last 5h: <strong>{_fmt_toks(t5.get('input', 0) + t5.get('output', 0))}</strong> in/out, {_fmt_toks(t5.get('cache_read', 0))} cached.</p>"
+            f"<p class='sub'>Last {days}d: {_fmt_toks(tp.get('input', 0) + tp.get('output', 0))} in/out, {_fmt_toks(tp.get('cache_read', 0))} cached{cost_txt}.</p>"
+            f"</div>"
+        )
+    else:
+        tiles.append(
+            "<div class='tile'><div><strong>Gemini / Antigravity</strong>"
+            "<span class='badge neutral'>No cache</span></div>"
+            "<p class='sub'>T3 Code Gemini usage caches were not found. No percentage is available.</p></div>"
+        )
+
+    # --- Section: Where it went ---
+    cw = snapshot["where"]["claude_window"]
+    cp = snapshot["where"]["claude_period"]
+    xp = snapshot["where"]["codex_period"]
+    gp = snapshot["where"]["gemini_period"]
+
+    rules_html = "".join(
+        f"<li><strong>{_esc(name)}:</strong> {_esc(desc)}</li>"
+        for name, desc in snapshot["kind_rules"]
+    )
+
+    where_win_html = ""
+    if cw["total"] > 0:
+        where_win_html = (
+            "<div class='note'><strong>Current Claude 5-hour window</strong> (estimate)</div>"
+            + _render_thread_table("Threads (current window)", cw["by_thread"][:8], "u")
+            + _render_simple_table("Kind of work (current window)", cw["by_kind"], "u")
+        )
+
+    gemini_rows = []
+    for r in gp.get("by_model") or []:
+        gemini_rows.append(
+            f"<tr><td>{_esc(r['model'])}</td>"
+            f"<td class='num'>{_fmt_toks(r['input'])}</td>"
+            f"<td class='num'>{_fmt_toks(r['cache_read'])}</td>"
+            f"<td class='num'>{_fmt_toks(r['output'])}</td>"
+            f"<td class='num'>{r['pct']:.0f}%</td></tr>"
+        )
+    gemini_table = (
+        "<h3>Gemini / Antigravity models (" + f"{days}d, includes non-Gemini models run inside Antigravity)</h3>"
+        "<div class='table-wrap'><table><thead><tr><th>Model</th><th class='num'>In</th><th class='num'>Cache read</th><th class='num'>Out</th><th class='num'>Share</th></tr></thead>"
+        f"<tbody>{''.join(gemini_rows)}</tbody></table></div>"
+        if gemini_rows
+        else "<p class='sub'>No Gemini/Antigravity model rows in this range.</p>"
+    )
+
+    # --- Section: What came out ---
+    oc = snapshot["outcomes"]
+    oc_rows = []
+    for r in oc["rows"]:
+        pr_links = ", ".join(
+            f"<a href='{_esc(p['url'])}'>#{p['number']}</a>" if p.get("url") else f"#{p['number']}"
+            for p in r["prs"][:6]
+        ) or "—"
+        per_pr = f"{r['claude_per_pr']:.2f} u/PR" if r["claude_per_pr"] is not None else "—"
+        oc_rows.append(
+            f"<tr><td>{_esc(r['project'])}</td>"
+            f"<td class='num'>{r['claude_units']:.2f} u</td>"
+            f"<td class='num'>{r['codex_units']:.2f} M</td>"
+            f"<td class='num'>{r['merged_prs']}</td>"
+            f"<td class='num'>{_esc(per_pr)}</td>"
+            f"<td>{pr_links}</td></tr>"
+        )
+    outcomes_table = (
+        "<div class='table-wrap'><table><thead><tr><th>Project</th><th class='num'>Claude (est.)</th><th class='num'>ChatGPT (wtd)</th><th class='num'>Merged PRs</th><th class='num'>Claude / PR</th><th>PRs</th></tr></thead>"
+        f"<tbody>{''.join(oc_rows)}</tbody></table></div>"
+        if oc_rows
+        else "<p class='sub'>No project usage or merged PRs in this range.</p>"
+    )
+
+    # --- Section: Words ---
+    wd = snapshot["words"]
+    if wd["enough_data"]:
+        def _wrows(items: list[dict[str, Any]]) -> str:
+            return "".join(
+                f"<tr><td><code>{_esc(i['word'])}</code></td>"
+                f"<td class='num'>{i['jobs']}</td>"
+                f"<td class='num'>{i['pct_diff']:+.0f}%</td></tr>"
+                for i in items
+            ) or "<tr><td colspan='3' class='sub'>None</td></tr>"
+        words_html = (
+            f"<p class='sub'>Compared {wd['comparable_jobs']} Claude jobs with similar peers (same project, model, and thread length bucket). "
+            f"Words in fewer than {wd['min_jobs_rule']} jobs are hidden.</p>"
+            "<div class='grid'>"
+            f"<div><h3>Words appearing with higher usage</h3><table><thead><tr><th>Word</th><th class='num'>Jobs</th><th class='num'>vs peers without</th></tr></thead><tbody>{_wrows(wd['higher'])}</tbody></table></div>"
+            f"<div><h3>Words appearing with lower usage</h3><table><thead><tr><th>Word</th><th class='num'>Jobs</th><th class='num'>vs peers without</th></tr></thead><tbody>{_wrows(wd['lower'])}</tbody></table></div>"
+            "</div>"
+        )
+    else:
+        words_html = f"<div class='note'><strong>Not enough data yet.</strong> {_esc(wd['reason'])}</div>"
+
+    # --- Section: By model and effort (median) ---
+    def _fmt_sec(sec: float | None) -> str:
+        if sec is None:
+            return "—"
+        s = int(round(sec))
+        if s < 60:
+            return f"{s}s"
+        m, rem = divmod(s, 60)
+        return f"{m}m {rem}s" if m < 60 else f"{m // 60}h {m % 60}m"
+
+    def _fmt_opt_tok(n: int | None) -> str:
+        return _fmt_toks(n) if n is not None else "—"
+
+    me_rows = []
+    for r in snapshot.get("models_effort") or []:
+        eff = r["effort"] if r.get("effort") else "—"
+        turns = f"{r['median_turns']:.0f}" if r.get("median_turns") is not None else "—"
+        me_rows.append(
+            f"<tr><td>{_esc(r['provider'])}</td>"
+            f"<td><code>{_esc(r['model'])}</code></td>"
+            f"<td>{_esc(eff)}</td>"
+            f"<td class='num'>{r['jobs']}</td>"
+            f"<td class='num'>{_fmt_opt_tok(r['median_input'])}</td>"
+            f"<td class='num'>{_fmt_opt_tok(r['median_cache_read'])}</td>"
+            f"<td class='num'>{_fmt_opt_tok(r['median_cache_write'])}</td>"
+            f"<td class='num'>{_fmt_opt_tok(r['median_output'])}</td>"
+            f"<td class='num'>{_esc(_fmt_sec(r['median_active_seconds']))}</td>"
+            f"<td class='num'>{_esc(turns)}</td></tr>"
+        )
+    models_effort_table = (
+        "<div class='table-wrap'><table><thead><tr>"
+        "<th>Provider</th><th>Model</th><th>Effort</th><th class='num'>Jobs</th>"
+        "<th class='num'>Med. in</th><th class='num'>Med. cache read</th>"
+        "<th class='num'>Med. cache write</th><th class='num'>Med. out</th>"
+        "<th class='num'>Med. active</th><th class='num'>Med. turns</th>"
+        f"</tr></thead><tbody>{''.join(me_rows)}</tbody></table></div>"
+        if me_rows
+        else "<p class='sub'>No job records in this range.</p>"
+    )
+
+    # --- Section: Recent jobs & notes ---
+    job_rows = []
+    for j in snapshot["jobs"][:15]:
+        mark = j.get("mark")
+        mark_txt = f"{mark['verdict']}" if isinstance(mark, dict) and mark.get("verdict") else j.get("outcome", "unknown")
+        proj_txt = j.get("project") or "—"
+        unit_sym = "u" if j["provider"] == "claude" else "M"
+        job_rows.append(
+            f"<tr><td><code>{_esc(j['job_id'])}</code></td>"
+            f"<td>{_esc(j['date'])}</td>"
+            f"<td>{_esc(proj_txt)}: {_esc(j['title'])}</td>"
+            f"<td class='num'>{j['units']:.2f} {_esc(unit_sym)}</td>"
+            f"<td>{_esc(j['top_kind'])}</td>"
+            f"<td>{_esc(mark_txt)}</td></tr>"
+        )
+    ns_line = ""
+    if notes_stats:
+        ns_line = (
+            f" Notes updated: +{notes_stats['added']} new, {notes_stats['updated']} refreshed, "
+            f"{notes_stats['kept_edited']} user-edited kept untouched."
+        )
+
+    st = snapshot["stats"]
+    return f"""<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>UsageNotes</title>
+<style>{_CSS}</style>
+</head>
+<body>
+<div class="wrap">
+<header>
+  <h1>UsageNotes</h1>
+  <p class="sub">Local snapshot generated {_esc(snapshot['generated_text'])} · last {days} days · nothing leaves this computer.</p>
+</header>
+
+<section id="now">
+  <h2>1. Now</h2>
+  <div class="grid">{''.join(tiles)}</div>
+  <p class="sub">Warnings show at <strong>60%</strong> (heads up) and <strong>80%</strong> (near limit). Claude units match <code>usage.py</code> list-price weights.</p>
+</section>
+
+<section id="where">
+  <h2>2. Where it went</h2>
+  {where_win_html}
+  <div class="grid">
+    <div>{_render_simple_table(f'Claude by project ({days}d, est.)', cp['by_project'], 'u')}</div>
+    <div>{_render_simple_table(f'Claude by model ({days}d, est.)', cp['by_model'], 'u')}</div>
+  </div>
+  {_render_thread_table(f'Claude largest threads ({days}d, est.)', cp['by_thread'], 'u')}
+  {_render_simple_table(f'Claude kind of work ({days}d, est.)', cp['by_kind'], 'u')}
+  <div class="note"><strong>How kind of work is labeled:</strong><ul class="compact">{rules_html}</ul></div>
+  <div class="grid">
+    <div>{_render_simple_table(f'ChatGPT/Codex by project ({days}d, wtd M tok)', xp['by_project'], 'M')}</div>
+    <div>{_render_simple_table(f'ChatGPT/Codex by model ({days}d, wtd M tok)', xp['by_model'], 'M')}</div>
+  </div>
+  {gemini_table}
+</section>
+
+<section id="models">
+  <h2>3. By model and effort (medians)</h2>
+  <div class="note"><strong>Models got different jobs, so this is not a fair test.</strong> New model names work automatically with no code change. Empty cells mean the log does not record that field. Active time is estimated by summing gaps of 5 minutes or less between steps (longer pauses count as waiting for you). Per-job records are saved in <code>data/jobs.jsonl</code>.</div>
+  {models_effort_table}
+</section>
+
+<section id="outcomes">
+  <h2>4. What came out</h2>
+  <div class="note"><strong>A merged PR is not the same as value.</strong> Use <code>python -m usagenotes mark &lt;job_id&gt; useful</code> or <code>not-useful</code> to record what actually helped.</div>
+  <p class="sub">{_esc(oc['gh_note'])} Marked so far: {oc['marks_useful']} useful, {oc['marks_not_useful']} not useful.</p>
+  {outcomes_table}
+</section>
+
+<section id="words">
+  <h2>5. Words in requests</h2>
+  <div class="note"><strong>This does not prove a cause.</strong> Words only appear alongside usage; project size, task difficulty, and thread length matter more.</div>
+  {words_html}
+</section>
+
+<section id="notes">
+  <h2>6. Notes &amp; recent jobs</h2>
+  <p class="sub">Plain-English entries are saved in <code>data/notes.md</code>.{_esc(ns_line)} Edited entries are never overwritten.</p>
+  <div class="table-wrap">
+    <table>
+      <thead><tr><th>Job ID</th><th>Date</th><th>Project / Thread</th><th class="num">Cost</th><th>Main work</th><th>Verdict</th></tr></thead>
+      <tbody>{''.join(job_rows) if job_rows else '<tr><td colspan="6" class="sub">No jobs yet.</td></tr>'}</tbody>
+    </table>
+  </div>
+</section>
+
+<footer>
+  UsageNotes · local read-only run · Claude files: {st['claude_files_scanned']} read / {st['claude_files_cached']} cached ·
+  Codex files: {st['codex_files_scanned']} read / {st['codex_files_cached']} cached ·
+  Gemini rows: {st['gemini_rows_30d']} ({st['gemini_dups_skipped']} duplicate rows skipped)
+</footer>
+</div>
+</body>
+</html>
+"""
+
+
+def write_report(data_dir: Path, snapshot: dict[str, Any], notes_stats: dict[str, int] | None = None) -> Path:
+    report_path = data_dir / "report.html"
+    atomic_write_text(report_path, render_html(snapshot, notes_stats))
+    return report_path
