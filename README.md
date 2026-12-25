@@ -4,7 +4,7 @@ A small, private command-line tool that reads your local AI coding logs and writ
 
 ## What it does
 - **Now:** One figure per allowance for Claude, ChatGPT/Codex and Gemini/Antigravity: a real reading of the running session plus the estimated use since, with reset time and run-out pace. Without a reading, an estimate marked rough. Warns at 60% and 80%.
-- **Do this to use less:** Flags chats over 200k tokens still in use, long chats taken up again after the cache ran out (how often, estimated extra cost), and the share of use in subagents (Claude logs only).
+- **Do this to use less:** Flags chats over 200k tokens used in the last 3 hours, long chats taken up again after the cache ran out (how often, estimated extra cost), and the share of use in subagents (Claude logs only).
 - **Cost per finished job:** For each job with a merged PR of its own or marked useful, the estimated share of a session as a range, with medians per project and model. Orchestration threads are shown apart; jobs without a result are listed as such.
 - **Where it went:** Splits usage by project, thread, model, and kind of work (`building`, `reading`, `testing`, `chat history read again`, `other`). Project names come from the folders your tool calls actually used, your own PR links, T3 Code metadata, or `cwd` — never from temporary scratch folder ids.
 - **By model and effort:** Records one line per job in `data/jobs.jsonl` (provider, exact model id, effort, project, times, active duration, split token counts, turns, follow-ups, outcome) and shows medians by model and effort. New model names work without changing code. Models got different jobs, so the table is not a fair test.
