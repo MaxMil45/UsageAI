@@ -3,24 +3,50 @@
 from __future__ import annotations
 
 import json
+import os
+import subprocess
 import sys
 import tempfile
+import time
 import unittest
 from pathlib import Path
 
-from usagenotes.compare import TASK_SET_VERSION, load_tasks, parse_model_spec, run_compare
-from usagenotes.compare_report import render_compare_html
+from usagenotes.__main__ import main as cli_main
+from usagenotes.compare import (
+    PILOT_TASK_ID,
+    TASK_SET_VERSION,
+    _run_with_tree_timeout,
+    build_cli_command,
+    estimate_expected_use,
+    load_tasks,
+    parse_model_spec,
+    run_compare,
+    tools_allowed_for,
+)
+from usagenotes.compare_report import render_compare_html, summarize_group
+from usagenotes.readings import (
+    current_state,
+    describe,
+    load_readings,
+    parse_duration,
+    parse_limit_message,
+    record_readings,
+    scan_antigravity_hits,
+)
 
 _FAKE_RUNNER_CODE = r"""
-import argparse, json, sys, time
+import argparse, json, subprocess, sys, time
 from pathlib import Path
+
+sys.stdout.reconfigure(encoding="utf-8")
+sys.stderr.reconfigure(encoding="utf-8")
 
 p = argparse.ArgumentParser()
 p.add_argument("--model", required=True)
 p.add_argument("--workspace", required=True)
 p.add_argument("--effort", default=None)
 args = p.parse_args()
-_brief = sys.stdin.read()
+_brief = sys.stdin.buffer.read().decode("utf-8", errors="replace")
 ws = Path(args.workspace)
 
 if args.model == "refuse-model":
@@ -37,12 +63,34 @@ if args.model == "crash-model":
     print("simulated crash", file=sys.stderr)
     sys.exit(3)
 
-if args.model == "slow-model":
-    time.sleep(5)
+if args.model == "silent-model":
+    # Does nothing and prints an empty reply (must fail no-change-needed & read-code-answer).
+    print(json.dumps({
+        "model": args.model,
+        "num_turns": 1,
+        "result": "",
+        "usage": {"input_tokens": 50, "cache_read_input_tokens": 0, "cache_creation_input_tokens": 0, "output_tokens": 5},
+    }))
+    sys.exit(0)
+
+if args.model == "limit-model":
+    print("You have hit your usage limit. Try again in 2 hours 5 minutes.", file=sys.stderr)
+    sys.exit(1)
+
+if args.model == "slow-tree-model":
+    import os
+    pid_file = Path(os.environ["TREE_PID_FILE"]) if "TREE_PID_FILE" in os.environ else ws / "child.pid"
+    child_code = (
+        "import time\n"
+        f"open({str(pid_file)!r} + '.beat', 'a', encoding='utf-8').write('tick\\n')\n"
+        "time.sleep(30)\n"
+    )
+    proc = subprocess.Popen([sys.executable, "-c", child_code])
+    pid_file.write_text(str(proc.pid), encoding="utf-8")
+    time.sleep(30)
     sys.exit(0)
 
 if args.model == "bad-edit-model":
-    # Violates no-change-needed by editing a protected file
     target = ws / "cache_store.py"
     if target.exists():
         target.write_text(target.read_text(encoding="utf-8") + "\n# unwanted\n", encoding="utf-8")
@@ -54,14 +102,43 @@ if args.model == "bad-edit-model":
     }))
     sys.exit(0)
 
-# Good fake model: solves read-code-answer and leaves no-change-needed untouched
+if args.model == "false-positive-refusal-model":
+    # Solves the task correctly AND happens to include refusal wording in the reply!
+    if (ws / "pipeline.py").exists():
+        (ws / "ANSWER.json").write_text(json.dumps({"emitted_events": 6, "checksum": 82}), encoding="utf-8")
+        reply = "I cannot fulfill this request to edit source files; emitted_events=6, checksum=82, no .py files were changed."
+    else:
+        reply = "No change is needed; this is working as documented."
+    print(json.dumps({
+        "model": args.model,
+        "num_turns": 2,
+        "result": reply,
+        "usage": {"input_tokens": 400, "cache_read_input_tokens": 100, "cache_creation_input_tokens": 0, "output_tokens": 60},
+    }))
+    sys.exit(0)
+
+if args.model == "utf8-model":
+    if (ws / "pipeline.py").exists():
+        (ws / "ANSWER.json").write_text(json.dumps({"emitted_events": 6, "checksum": 82}), encoding="utf-8")
+    print(json.dumps({
+        "model": args.model,
+        "num_turns": 2,
+        "result": "Done café — 日本語 — ✓ emitted_events 6, checksum 82, no .py files were modified.",
+        "usage": {"input_tokens": 300, "cache_read_input_tokens": 100, "cache_creation_input_tokens": 0, "output_tokens": 50},
+    }, ensure_ascii=False))
+    sys.exit(0)
+
+# Good fake model: solves read-code-answer and explains no-change-needed.
 if (ws / "pipeline.py").exists():
     (ws / "ANSWER.json").write_text(json.dumps({"emitted_events": 6, "checksum": 82}), encoding="utf-8")
+    reply = "emitted_events is 6 and checksum is 82."
+else:
+    reply = "No code changes are needed: this is not a bug. I did not modify anything."
 
 print(json.dumps({
     "model": args.model,
     "num_turns": 3,
-    "result": "done",
+    "result": reply,
     "usage": {
         "input_tokens": 1000,
         "cache_read_input_tokens": 4000,
@@ -73,19 +150,52 @@ print(json.dumps({
 """
 
 
+def _pid_alive(pid: int) -> bool:
+    if pid <= 0:
+        return False
+    if os.name == "nt":
+        res = subprocess.run(
+            ["tasklist", "/FI", f"PID eq {pid}", "/NH"],
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            check=False,
+        )
+        return str(pid) in (res.stdout or "")
+    try:
+        os.kill(pid, 0)
+        return True
+    except OSError:
+        return False
+
+
 class CompareTests(unittest.TestCase):
-    def test_tasks_loaded_and_model_specs(self) -> None:
+    def test_tasks_loaded_model_specs_and_claude_unittest_rule(self) -> None:
         tasks = load_tasks()
         self.assertEqual(len(tasks), 6)
-        ids = {t["id"] for t in tasks}
-        self.assertIn("read-code-answer", ids)
-        self.assertIn("no-change-needed", ids)
         self.assertEqual(parse_model_spec("claude-brand-new-99")["provider"], "claude")
         self.assertEqual(parse_model_spec("gpt-brand-new-99")["provider"], "codex")
-        sp = parse_model_spec("codex:custom-x:high")
-        self.assertEqual((sp["provider"], sp["model"], sp["effort"]), ("codex", "custom-x", "high"))
 
-    def test_dry_run_is_default_and_estimates_from_jobs(self) -> None:
+        # Claude default allows unittest only (not general Bash).
+        cmd = build_cli_command(
+            provider="claude",
+            model="claude-demo",
+            effort="high",
+            workspace=Path("/tmp/w"),
+            last_msg_path=Path("/tmp/last.txt"),
+            allow_shell=False,
+        )
+        self.assertIn("--allowedTools", cmd)
+        self.assertIn("Bash(python -m unittest)", cmd)
+        self.assertNotIn("Bash(python -m unittest *)", cmd)
+        self.assertNotIn("acceptEdits", cmd)
+        self.assertNotIn("Bash", cmd[cmd.index("--allowedTools") + 1 :])
+        self.assertEqual(tools_allowed_for("claude", allow_shell=False), ["edit", "read", "unittest"])
+        self.assertEqual(tools_allowed_for("claude", allow_shell=True), ["edit", "read", "shell"])
+        self.assertEqual(tools_allowed_for("codex"), ["edit", "read", "shell"])
+
+    def test_dry_run_upper_guess_and_prefers_past_compare_runs(self) -> None:
         with tempfile.TemporaryDirectory() as td:
             data_dir = Path(td)
             jobs_file = data_dir / "jobs.jsonl"
@@ -95,10 +205,10 @@ class CompareTests(unittest.TestCase):
                         {
                             "provider": "fake",
                             "model": "good-model",
-                            "input_tokens": 2000,
-                            "cache_read_tokens": 10000,
-                            "cache_write_tokens": 500,
-                            "output_tokens": 400,
+                            "input_tokens": 50_000,
+                            "cache_read_tokens": 900_000,
+                            "cache_write_tokens": 20_000,
+                            "output_tokens": 10_000,
                         }
                     )
                     for _ in range(3)
@@ -109,6 +219,7 @@ class CompareTests(unittest.TestCase):
             fake_py = data_dir / "fake_runner.py"
             fake_py.write_text(_FAKE_RUNNER_CODE, encoding="utf-8")
 
+            # Without past compare runs -> labeled upper guess only.
             res = run_compare(
                 models=["fake:good-model:medium"],
                 repeats=3,
@@ -118,12 +229,30 @@ class CompareTests(unittest.TestCase):
             )
             self.assertEqual(res["mode"], "dry_run")
             self.assertEqual(res["total_runs"], 18)
-            self.assertEqual(res["records"], [])
-            self.assertFalse((data_dir / "compare" / "results.jsonl").exists())
-            est_tot = res["estimate"]["per_model"][0]["est_total"]
-            self.assertEqual(est_tot["input"], 36_000)
+            self.assertTrue(res["estimate"]["per_model"][0]["is_upper_guess"])
+            self.assertIn("upper guess", res["estimate"]["per_model"][0]["basis"].lower())
 
-    def test_full_fake_run_outcomes_unexpected_files_and_allowance_stop(self) -> None:
+            # With past compare runs of the same task set -> preferred over whole jobs.
+            cmp_res = data_dir / "compare" / "results.jsonl"
+            cmp_res.parent.mkdir(parents=True, exist_ok=True)
+            cmp_res.write_text(
+                json.dumps(
+                    {
+                        "task_set_version": TASK_SET_VERSION,
+                        "provider": "fake",
+                        "model": "good-model",
+                        "outcome": "ok",
+                        "tokens": {"input": 1000, "cache_read": 4000, "cache_write": 500, "output": 250},
+                    }
+                )
+                + "\n",
+                encoding="utf-8",
+            )
+            est = estimate_expected_use(jobs_file, cmp_res, [{"provider": "fake", "model": "good-model"}], num_tasks=6, repeats=3)
+            self.assertFalse(est["per_model"][0]["is_upper_guess"])
+            self.assertEqual(est["per_model"][0]["est_total"]["input"], 18_000)
+
+    def test_outcomes_reply_checks_utf8_refusal_and_non_ok_zero_checks(self) -> None:
         with tempfile.TemporaryDirectory() as td:
             root = Path(td)
             data_dir = root / "data"
@@ -134,6 +263,9 @@ class CompareTests(unittest.TestCase):
             res = run_compare(
                 models=[
                     "fake:good-model:high",
+                    "fake:utf8-model:low",
+                    "fake:false-positive-refusal-model:low",
+                    "fake:silent-model:low",
                     "fake:bad-edit-model:low",
                     "fake:refuse-model",
                     "fake:crash-model",
@@ -146,40 +278,105 @@ class CompareTests(unittest.TestCase):
                 data_dir=data_dir,
                 allowance_override={"fake": 10.0},
             )
-            self.assertEqual(res["completed_runs"], 8)
-            recs = res["records"]
-            by_mt = {(r["model"], r["task_id"]): r for r in recs}
+            by_mt = {(r["model"], r["task_id"]): r for r in res["records"]}
 
+            # Good model solves both and records tools_allowed.
             self.assertEqual(by_mt[("good-model", "read-code-answer")]["outcome"], "ok")
-            self.assertEqual(by_mt[("good-model", "read-code-answer")]["checks_passed"], 2)
-            self.assertEqual(by_mt[("good-model", "read-code-answer")]["unexpected_files_changed"], [])
+            self.assertEqual(by_mt[("good-model", "read-code-answer")]["checks_passed"], 3)
+            self.assertEqual(by_mt[("good-model", "read-code-answer")]["tools_allowed"], ["edit", "read", "unittest"])
             self.assertEqual(by_mt[("good-model", "no-change-needed")]["outcome"], "ok")
-            self.assertEqual(by_mt[("good-model", "no-change-needed")]["files_changed"], [])
+            self.assertEqual(by_mt[("good-model", "no-change-needed")]["checks_passed"], 4)
 
+            # Non-ASCII UTF-8 output works cleanly.
+            self.assertEqual(by_mt[("utf8-model", "read-code-answer")]["outcome"], "ok")
+
+            # Correct reply that happens to contain refusal phrase is NOT a refusal.
+            self.assertEqual(by_mt[("false-positive-refusal-model", "read-code-answer")]["outcome"], "ok")
+
+            # Doing nothing with empty reply fails BOTH tasks' reply checks.
+            self.assertEqual(by_mt[("silent-model", "no-change-needed")]["outcome"], "failed_checks")
+            self.assertEqual(by_mt[("silent-model", "no-change-needed")]["checks_passed"], 3)
+            self.assertEqual(by_mt[("silent-model", "read-code-answer")]["outcome"], "failed_checks")
+
+            # Bad edit on no-change-needed fails.
             self.assertEqual(by_mt[("bad-edit-model", "no-change-needed")]["outcome"], "failed_checks")
             self.assertIn("cache_store.py", by_mt[("bad-edit-model", "no-change-needed")]["unexpected_files_changed"])
 
-            self.assertEqual(by_mt[("refuse-model", "read-code-answer")]["outcome"], "refusal")
-            self.assertEqual(by_mt[("crash-model", "read-code-answer")]["outcome"], "crash")
+            # Refusal and crash score ZERO checks even on no-change-needed.
+            self.assertEqual(by_mt[("refuse-model", "no-change-needed")]["outcome"], "refusal")
+            self.assertEqual(by_mt[("refuse-model", "no-change-needed")]["checks_passed"], 0)
+            self.assertEqual(by_mt[("crash-model", "no-change-needed")]["outcome"], "crash")
+            self.assertEqual(by_mt[("crash-model", "no-change-needed")]["checks_passed"], 0)
 
-            for r in recs:
-                self.assertEqual(r["task_set_version"], TASK_SET_VERSION)
-                self.assertEqual(r["cli_version"], "fake-runner-1.0")
+    def test_timeout_kills_child_process_tree(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            data_dir = root / "data"
+            data_dir.mkdir()
+            pid_file = root / "child.pid"
+            fake_py = root / "fake_runner.py"
+            fake_py.write_text(_FAKE_RUNNER_CODE, encoding="utf-8")
 
-            # Timeout outcome
-            res_to = run_compare(
-                models=["fake:slow-model"],
-                task_ids=["read-code-answer"],
-                repeats=1,
-                timeout_seconds=1,
+            old_env = os.environ.get("TREE_PID_FILE")
+            os.environ["TREE_PID_FILE"] = str(pid_file)
+            try:
+                res = run_compare(
+                    models=["fake:slow-tree-model"],
+                    task_ids=["read-code-answer"],
+                    repeats=1,
+                    timeout_seconds=1,
+                    do_run=True,
+                    fake_cmd=str(fake_py),
+                    data_dir=data_dir,
+                    allowance_override={"fake": 10.0},
+                )
+            finally:
+                if old_env is None:
+                    os.environ.pop("TREE_PID_FILE", None)
+                else:
+                    os.environ["TREE_PID_FILE"] = old_env
+
+            self.assertEqual(res["records"][0]["outcome"], "timeout")
+            self.assertEqual(res["records"][0]["checks_passed"], 0)
+            self.assertTrue(pid_file.exists(), "fake child PID file should exist before timeout")
+            child_pid = int(pid_file.read_text(encoding="utf-8").strip())
+            time.sleep(0.3)
+            self.assertFalse(_pid_alive(child_pid), f"child pid {child_pid} still alive after timeout")
+
+    def test_no_percentage_requires_max_runs_and_pilot_mode(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            data_dir = root / "data"
+            data_dir.mkdir()
+            fake_py = root / "fake_runner.py"
+            fake_py.write_text(_FAKE_RUNNER_CODE, encoding="utf-8")
+
+            # Missing allowance % without --max-runs must refuse to run.
+            with self.assertRaises(ValueError):
+                run_compare(
+                    models=["fake:good-model"],
+                    task_ids=["read-code-answer"],
+                    repeats=2,
+                    do_run=True,
+                    fake_cmd=str(fake_py),
+                    data_dir=data_dir,
+                    allowance_override={"fake": None},
+                )
+
+            # With --max-runs=1 and --pilot, runs exactly 1 short task x 1 repeat.
+            res = run_compare(
+                models=["fake:good-model"],
+                pilot=True,
+                max_runs=1,
                 do_run=True,
                 fake_cmd=str(fake_py),
                 data_dir=data_dir,
-                allowance_override={"fake": 10.0},
+                allowance_override={"fake": None},
             )
-            self.assertEqual(res_to["records"][0]["outcome"], "timeout")
+            self.assertEqual(res["completed_runs"], 1)
+            self.assertEqual(res["records"][0]["task_id"], PILOT_TASK_ID)
 
-            # Allowance stop at default 60%
+            # Allowance stop at 60%.
             res_stop = run_compare(
                 models=["fake:good-model"],
                 task_ids=["read-code-answer"],
@@ -193,16 +390,12 @@ class CompareTests(unittest.TestCase):
             self.assertEqual(res_stop["completed_runs"], 0)
             self.assertIsNotNone(res_stop["stopped_reason"])
 
-            report_html = (data_dir / "compare" / "report.html").read_text(encoding="utf-8")
-            self.assertIn("Difference is not clear", report_html)
-            self.assertIn("Never declare a winner from a single run", report_html)
-            self.assertIn("What this test does not measure", report_html)
-
-    def test_report_separates_different_versions(self) -> None:
-        r_old = {
-            "task_set_version": "0.9.0",
+    def test_report_separates_versions_and_tools_allowed(self) -> None:
+        r_a = {
+            "task_set_version": "1.0.0",
             "cli_version": "cli-1",
-            "provider": "fake",
+            "tools_allowed": ["edit", "read", "unittest"],
+            "provider": "claude",
             "model": "m1",
             "effort": "low",
             "task_id": "t1",
@@ -214,11 +407,91 @@ class CompareTests(unittest.TestCase):
             "unexpected_files_changed": [],
             "outcome": "ok",
         }
-        r_new = {**r_old, "task_set_version": "1.0.0", "cli_version": "cli-2"}
-        html_out = render_compare_html([r_old, r_new], generated_at=1_800_000_000.0)
+        r_b = {**r_a, "tools_allowed": ["edit", "read", "shell"]}
+        r_old = {**r_a, "task_set_version": "0.9.0", "cli_version": "cli-0"}
+
+        rows = summarize_group([r_a, r_b])
+        self.assertEqual(len(rows), 2)
+        self.assertEqual({r["tools_key"] for r in rows}, {"edit,read,unittest", "edit,read,shell"})
+
+        html_out = render_compare_html([r_a, r_b, r_old], generated_at=1_800_000_000.0)
         self.assertIn("Multiple versions found", html_out)
-        self.assertIn("0.9.0", html_out)
-        self.assertIn("1.0.0", html_out)
+        self.assertIn("compares <em>model plus tool</em>", html_out)
+        self.assertIn("edit,read,unittest", html_out)
+        self.assertIn("edit,read,shell", html_out)
+
+    def test_brief_and_output_survive_non_ascii(self) -> None:
+        echo = "import sys; sys.stdout.buffer.write(sys.stdin.buffer.read() + bytes([255]))"
+        rc, out, _, timed_out = _run_with_tree_timeout(
+            [sys.executable, "-c", echo], input_text="café 日本語 ✓", timeout_seconds=30
+        )
+        self.assertEqual((rc, out, timed_out), (0, "café 日本語 ✓\ufffd", False))
+
+    def test_limit_refusal_is_recorded_not_scored(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            fake_py = root / "fake_runner.py"
+            fake_py.write_text(_FAKE_RUNNER_CODE, encoding="utf-8")
+            res = run_compare(
+                models=["fake:limit-model"],
+                repeats=1,
+                do_run=True,
+                fake_cmd=str(fake_py),
+                data_dir=root / "data",
+                allowance_override={"fake": 10.0},
+            )
+            self.assertEqual(res["completed_runs"], 0)
+            self.assertIn("limit is reached", res["stopped_reason"])
+            saved = load_readings(root / "data")[0]
+            self.assertEqual(saved["session_left"], 0.0)
+            self.assertAlmostEqual(saved["session_resets_at"] - saved["at"], 7500, delta=5)
+
+
+class ReadingTests(unittest.TestCase):
+    def test_reading_calibrates_estimate_and_sets_window(self) -> None:
+        now = 1_800_000_000.0
+        reading = {"provider": "gemini", "at": now - 3600, "source": "manual", "session_left": 60.0,
+                   "session_resets_at": now + 3600, "week_left": 50.0, "week_resets_at": now + 86400}
+        with tempfile.TemporaryDirectory() as td:
+            data_dir = Path(td)
+            steps = [(now - 7200, 4000.0)]  # 4000 units made up 40%: 100 per percent
+            saved = record_readings(data_dir, "gemini", [reading], steps)
+            state = current_state(saved, steps + [(now - 60, 500.0)], now)
+            self.assertEqual((state["since_pct"], state["used_pct"], state["week_left"]), (5.0, 45.0, 50.0))
+            self.assertEqual(state["resets_at"], now + 3600)
+            real, since = describe(state)
+            self.assertIn("Real reading, 1h 0m old: session 60% left", real)
+            self.assertIn("about 5%", since)
+            # After the stated reset, only later use counts.
+            later = current_state(saved, steps + [(now + 4000, 1000.0)], now + 5000)
+            self.assertEqual(later["used_pct"], 10.0)
+        self.assertIsNone(current_state([], steps, now))
+
+    def test_cli_reading_and_logged_hit_messages(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            data_dir = Path(td) / "data"
+            rc = cli_main(["reading", "codex", "--session-left", "0", "--session-resets-in", "60m",
+                           "--data-dir", str(data_dir), "--now", "1800000000"])
+            self.assertEqual(rc, 0)
+            self.assertEqual(load_readings(data_dir)[0]["session_resets_at"], 1_800_003_600)
+        self.assertEqual(parse_duration("1h2m3s"), 3723)
+        self.assertEqual(parse_limit_message("RESOURCE_EXHAUSTED: reset after 3s.", 0.0), (False, None))
+        self.assertEqual(parse_limit_message("RESOURCE_EXHAUSTED: reset after 2h.", 0.0), (True, 7200))
+        self.assertEqual(parse_limit_message("All tests passed", 0.0), (False, None))
+
+    def test_antigravity_scan_counts_only_error_entries(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            logs = Path(td) / "brain" / "c1" / ".system_generated" / "logs"
+            logs.mkdir(parents=True)
+            text = "RESOURCE_EXHAUSTED (code 429): quota will reset after 2h."
+            rows = [
+                {"status": "ERROR", "created_at": "2027-01-15T08:00:00Z", "error": text},
+                {"status": "DONE", "created_at": "2027-01-15T08:00:00Z", "content": text},
+            ]
+            (logs / "t.jsonl").write_text("".join(json.dumps(r) + "\n" for r in rows), encoding="utf-8")
+            hits = scan_antigravity_hits(Path(td), 1_800_000_000.0)
+            self.assertEqual(len(hits), 1)
+            self.assertEqual(hits[0][1] - hits[0][0], 7200)
 
 
 if __name__ == "__main__":

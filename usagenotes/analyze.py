@@ -9,6 +9,7 @@ from typing import Any
 
 from .classify import KIND_RULES, KINDS
 from .privacy import BRIEF_BOILERPLATE_WORDS, is_scratch_project
+from .readings import claude_steps, current_state, gemini_steps
 from .reread import analyze_rereading
 
 HOUR = 3600
@@ -428,6 +429,11 @@ def analyze_now(
     }
 
     return {
+        "readings": {
+            "claude": current_state(claude_data.get("readings") or [], claude_steps(claude_data), now),
+            "codex": current_state(codex_data.get("readings") or [], [], now),
+            "gemini": current_state(gemini_data.get("readings") or [], gemini_steps(gemini_data), now),
+        },
         "codex": codex_windows,
         "claude": claude_now,
         "gemini": gemini_now,

@@ -85,20 +85,34 @@ def _is_solved(rec: dict[str, Any]) -> bool:
     return rec.get("outcome") == "ok" and tot > 0 and passed == tot and not unexp
 
 
+def _tools_key(rec: dict[str, Any]) -> str:
+    tools = rec.get("tools_allowed") or []
+    if isinstance(tools, list) and tools:
+        return ",".join(sorted(str(t) for t in tools))
+    return "unknown"
+
+
 def summarize_group(records: list[dict[str, Any]]) -> list[dict[str, Any]]:
-    """Aggregate records for a single (task_set_version, cli_version) group."""
-    by_key: dict[tuple[str, str, str], list[dict[str, Any]]] = collections.defaultdict(list)
+    """Aggregate records for a single (task_set_version, cli_version) group.
+
+    Never mixes runs with different `tools_allowed` into the same row.
+    """
+    by_key: dict[tuple[str, str, str, str], list[dict[str, Any]]] = collections.defaultdict(list)
     for r in records:
         key = (
             str(r.get("provider") or "unknown"),
             str(r.get("model") or "unknown"),
             str(r.get("effort") or "default"),
+            _tools_key(r),
         )
         by_key[key].append(r)
 
     rows: list[dict[str, Any]] = []
-    for (prov, model, effort), grecs in sorted(by_key.items()):
-        checks_passed = sum(int(x.get("checks_passed") or 0) for x in grecs)
+    for (prov, model, effort, tkey), grecs in sorted(by_key.items()):
+        checks_passed = sum(
+            int(x.get("checks_passed") or 0) if x.get("outcome") in ("ok", "failed_checks") else 0
+            for x in grecs
+        )
         checks_total = sum(int(x.get("checks_total") or 0) for x in grecs)
         solved = sum(1 for x in grecs if _is_solved(x))
         times = [float(x["elapsed_seconds"]) for x in grecs if x.get("elapsed_seconds") is not None]
@@ -120,6 +134,7 @@ def summarize_group(records: list[dict[str, Any]]) -> list[dict[str, Any]]:
                 "provider": prov,
                 "model": model,
                 "effort": effort,
+                "tools_key": tkey,
                 "runs": len(grecs),
                 "min_repeats_per_task": min_repeats,
                 "solved": solved,
@@ -192,7 +207,7 @@ def render_compare_html(
             oc_txt = ", ".join(f"{k}: {v}" for k, v in sorted(r["outcomes"].items()))
             body.append(
                 f"<tr>"
-                f"<td>{_esc(r['provider'])}<br><code>{_esc(r['model'])}</code><br><span class='sub'>effort: {_esc(r['effort'])}</span></td>"
+                f"<td>{_esc(r['provider'])}<br><code>{_esc(r['model'])}</code><br><span class='sub'>effort: {_esc(r['effort'])} · tools: {_esc(r['tools_key'])}</span></td>"
                 f"<td class='num'>{r['checks_passed']} / {r['checks_total']}<br><span class='sub'>{r['solved']}/{r['runs']} solved</span></td>"
                 f"<td class='num'>{_esc(r['time_med_range'])}</td>"
                 f"<td class='num'>{_esc(r['tokens_total_med_range'])}<br><span class='sub'>in {_esc(r['tokens_in_med_range'])} · cr {_esc(r['tokens_cr_med_range'])} · out {_esc(r['tokens_out_med_range'])}</span></td>"
@@ -205,20 +220,20 @@ def render_compare_html(
 
         # Per-task matrix
         task_ids = sorted({str(x.get("task_id") or "") for x in grecs})
-        model_labels = [(r["provider"], r["model"], r["effort"]) for r in rows]
-        m_headers = "".join(f"<th><code>{_esc(m)}</code><br><span class='sub'>{_esc(p)} · {_esc(e)}</span></th>" for p, m, e in model_labels)
+        model_labels = [(r["provider"], r["model"], r["effort"], r["tools_key"]) for r in rows]
+        m_headers = "".join(f"<th><code>{_esc(m)}</code><br><span class='sub'>{_esc(p)} · {_esc(e)} · {_esc(tk)}</span></th>" for p, m, e, tk in model_labels)
         t_rows = []
         for tid in task_ids:
             cells = []
-            for p, m, e in model_labels:
+            for p, m, e, tk in model_labels:
                 matching = [
                     x for x in grecs
-                    if x.get("task_id") == tid and x.get("provider") == p and x.get("model") == m and str(x.get("effort") or "default") == e
+                    if x.get("task_id") == tid and x.get("provider") == p and x.get("model") == m and str(x.get("effort") or "default") == e and _tools_key(x) == tk
                 ]
                 if not matching:
                     cells.append("<td class='sub'>—</td>")
                     continue
-                cp = sum(int(x.get("checks_passed") or 0) for x in matching)
+                cp = sum(int(x.get("checks_passed") or 0) if x.get("outcome") in ("ok", "failed_checks") else 0 for x in matching)
                 ct = sum(int(x.get("checks_total") or 0) for x in matching)
                 ocs = collections.Counter(str(x.get("outcome") or "crash") for x in matching)
                 non_ok = ", ".join(f"{k}:{v}" for k, v in sorted(ocs.items()) if k not in ("ok", "failed_checks"))
@@ -226,10 +241,21 @@ def render_compare_html(
                 cells.append(f"<td>{cp}/{ct} ({len(matching)}r){extra}</td>")
             t_rows.append(f"<tr><td><code>{_esc(tid)}</code></td>{''.join(cells)}</tr>")
 
+        providers_in_group = sorted({r["provider"] for r in rows})
+        tool_sets_in_group = sorted({r["tools_key"] for r in rows})
+        tool_note = (
+            "<div class='note'><strong>Model vs. tool:</strong> A comparison inside one command-line tool is fair for models. "
+            "A comparison across tools compares <em>model plus tool</em> (harness, prompts, and shell rules differ). "
+            "Runs with different allowed tools are kept in separate rows.</div>"
+        )
+        if len(providers_in_group) > 1 or len(tool_sets_in_group) > 1:
+            unc_note = unc_note + " This table spans multiple providers or tool sets."
+
         group_html.append(
             f"<section>"
             f"<h2>Task set <code>{_esc(tsv)}</code> · CLI <code>{_esc(cliv)}</code></h2>"
             f"<div class='note'>{unc_note}</div>"
+            f"{tool_note}"
             f"<div class='table-wrap'><table><thead><tr>"
             f"<th>Model</th><th class='num'>Checks</th><th class='num'>Time (med, range)</th>"
             f"<th class='num'>Tokens (med, range)</th><th class='num'>Steps</th>"

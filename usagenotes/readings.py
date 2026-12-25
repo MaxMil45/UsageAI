@@ -1,0 +1,278 @@
+"""Real allowance readings (entered by hand or a logged refusal) and what was used since.
+
+A limit hit is a reading with 0% of the session left. Provider logs are read only;
+readings are stored in `data/readings.jsonl`.
+"""
+
+from __future__ import annotations
+
+import datetime as dt
+import json
+import re
+import statistics
+from pathlib import Path
+from typing import Any, Iterable
+
+HOUR = 3600
+WINDOW = 5 * HOUR  # assumed session length
+MIN_LIMIT_WAIT = 10 * 60  # shorter waits are brief capacity throttles, not an allowance limit
+SAME_HIT = 10 * 60  # retries of one refusal state nearly the same reset time
+LOG_LOOKBACK = 35 * 24 * HOUR
+MIN_CALIBRATION_PCT = 5.0  # a smaller share used gives too rough a ratio
+
+_UNITS = {"d": 24 * HOUR, "h": HOUR, "m": 60, "s": 1}
+_PART = r"\d+(?:\.\d+)?\s*(?:days?|d|hours?|hrs?|h|minutes?|mins?|m|seconds?|secs?|s)(?![a-z])"
+_DURATION = rf"(?:{_PART}(?:\s*,?\s*(?:and\s+)?)?)+"
+_LIMIT_WORDS = re.compile(
+    r"usage limit reached|(?:hit|reached) your (?:usage |session |5-hour )?limit"
+    r"|resource_exhausted|exhausted your (?:capacity|quota)",
+    re.IGNORECASE,
+)
+_RESET_IN = re.compile(rf"(?:resets?(?: after| in)|try again in)\s+({_DURATION})", re.IGNORECASE)
+_RESET_EPOCH = re.compile(r"usage limit reached\|(\d{10})", re.IGNORECASE)
+
+Steps = list[tuple[float, float]]  # (time, weighted token units)
+
+
+def parse_duration(text: str) -> int | None:
+    """Parse `60m`, `1h2m3s` or `2 hours 5 minutes` into seconds."""
+    s = (text or "").strip().lower().rstrip(" ,")
+    if not re.fullmatch(_DURATION, s):
+        return None
+    parts = re.findall(r"(\d+(?:\.\d+)?)\s*([dhms])[a-z]*", s)
+    return int(sum(float(n) * _UNITS[u] for n, u in parts))
+
+
+def parse_limit_message(text: str, at: float) -> tuple[bool, int | None]:
+    """Return (is_limit_refusal, stated_reset_time) for a provider error message."""
+    if not _LIMIT_WORDS.search(text or ""):
+        return False, None
+    epoch = _RESET_EPOCH.search(text)
+    if epoch:
+        return True, int(epoch.group(1))
+    wait = _RESET_IN.search(text)
+    seconds = parse_duration(wait.group(1)) if wait else None
+    if seconds is None:
+        return True, None
+    if seconds < MIN_LIMIT_WAIT:
+        return False, None
+    return True, int(at + seconds)
+
+
+def scan_antigravity_hits(gemini_dir: Path, now: float) -> list[tuple[float, int]]:
+    """Return (hit_time, reset_time) from Antigravity error entries (read-only).
+
+    Only entries the tool itself marked as errors count, not chat text quoting one.
+    """
+    found: list[tuple[float, int]] = []
+    brain = gemini_dir / "brain"
+    if not brain.exists():
+        return found
+    for path in brain.rglob("*.jsonl"):
+        try:
+            if path.stat().st_mtime < now - LOG_LOOKBACK:
+                continue
+            with open(path, encoding="utf-8", errors="replace") as fh:
+                for line in fh:
+                    if "RESOURCE_EXHAUSTED" not in line:
+                        continue
+                    try:
+                        obj = json.loads(line)
+                        if obj.get("status") != "ERROR":
+                            continue
+                        stamp = str(obj["created_at"]).replace("Z", "+00:00")
+                        at = dt.datetime.fromisoformat(stamp).timestamp()
+                    except (ValueError, KeyError, AttributeError):
+                        continue
+                    is_limit, resets_at = parse_limit_message(str(obj.get("error") or ""), at)
+                    if is_limit and resets_at:
+                        found.append((at, resets_at))
+        except OSError:
+            continue
+    return sorted(found)
+
+
+def gemini_steps(gemini_data: dict[str, Any]) -> Steps:
+    """Gemini models only; cache reads count a tenth."""
+    return [
+        (s[0], s[3] + s[5] + s[6] + 0.1 * s[4])
+        for s in gemini_data.get("steps") or []
+        if "gemini" in str(s[2]).lower()
+    ]
+
+
+def claude_steps(claude_data: dict[str, Any]) -> Steps:
+    return [(m["ts"], m["units"]) for m in claude_data.get("msgs") or []]
+
+
+def _used(steps: Steps, after: float, upto: float) -> float:
+    return sum(u for t, u in steps if after < t <= upto)
+
+
+def load_readings(data_dir: Path) -> list[dict[str, Any]]:
+    path = data_dir / "readings.jsonl"
+    if not path.exists():
+        return []
+    out: list[dict[str, Any]] = []
+    for line in path.read_text(encoding="utf-8", errors="replace").splitlines():
+        try:
+            obj = json.loads(line)
+        except ValueError:
+            continue
+        if isinstance(obj, dict) and obj.get("provider") and obj.get("at") is not None:
+            out.append(obj)
+    return out
+
+
+def limit_hit(provider: str, at: float, resets_at: float | None, source: str) -> dict[str, Any]:
+    return {"provider": provider, "at": at, "source": source, "session_left": 0.0, "session_resets_at": resets_at}
+
+
+def record_readings(
+    data_dir: Path, provider: str, new: Iterable[dict[str, Any]], steps: Steps
+) -> list[dict[str, Any]]:
+    """Store new readings and the units used in each one's session up to that moment.
+
+    Logged hits already stored are skipped. Returns this provider's readings.
+    """
+    readings = load_readings(data_dir)
+    for item in new:
+        key = item.get("session_resets_at") or item["at"]
+        if item["source"] != "manual" and any(
+            r["provider"] == provider
+            and r.get("session_left") == 0
+            and abs((r.get("session_resets_at") or r["at"]) - key) < SAME_HIT
+            for r in readings
+        ):
+            continue
+        readings.append(dict(item))
+    readings.sort(key=lambda r: r["at"])
+    previous_reset: float | None = None
+    for r in readings:
+        if r["provider"] != provider or r.get("session_left") is None:
+            continue
+        reset = r.get("session_resets_at")
+        since = (reset or r["at"]) - WINDOW
+        if previous_reset is not None and since < previous_reset <= r["at"]:
+            since = previous_reset
+        used = _used(steps, since, r["at"])
+        # Logs can lag or age out, so never replace a fuller count with a smaller one.
+        if used > float(r.get("units") or 0.0):
+            r["units"] = round(used, 1)
+        previous_reset = reset or previous_reset
+    if readings:
+        data_dir.mkdir(parents=True, exist_ok=True)
+        (data_dir / "readings.jsonl").write_text(
+            "".join(json.dumps(r) + "\n" for r in readings), encoding="utf-8"
+        )
+    return [r for r in readings if r["provider"] == provider]
+
+
+def sync_gemini(data_dir: Path, gemini_dir: Path, gemini_data: dict[str, Any], now: float) -> list[dict[str, Any]]:
+    new = [limit_hit("gemini", at, reset, "log") for at, reset in scan_antigravity_hits(gemini_dir, now)]
+    return record_readings(data_dir, "gemini", new, gemini_steps(gemini_data))
+
+
+def sync_claude(data_dir: Path, claude_data: dict[str, Any]) -> list[dict[str, Any]]:
+    """Store logged Claude hits. The hit time is the last call logged before the reset."""
+    steps = claude_steps(claude_data)
+    new = []
+    for reset in claude_data.get("hits") or []:
+        before = [t for t, _ in steps if reset - WINDOW <= t < reset]
+        if before:
+            new.append(limit_hit("claude", max(before), int(reset), "log"))
+    return record_readings(data_dir, "claude", new, steps)
+
+
+def current_state(readings: list[dict[str, Any]], steps: Steps, now: float) -> dict[str, Any] | None:
+    """The newest real reading, plus an estimate of what was used since it.
+
+    `used_pct` estimates the running session and is None when nothing supports one.
+    """
+    session = [r for r in readings if r.get("session_left") is not None and r["at"] <= now]
+    week = [r for r in readings if r.get("week_left") is not None and r["at"] <= now]
+    if not session and not week:
+        return None
+    newest = max(session or week, key=lambda r: r["at"])
+    ratios = [
+        float(r["units"]) / (100.0 - r["session_left"])
+        for r in sorted(session, key=lambda r: r["at"])
+        if r.get("units") and 100.0 - r["session_left"] >= MIN_CALIBRATION_PCT
+    ][-10:]
+    per_pct = statistics.median(ratios) if ratios else None
+    out: dict[str, Any] = {
+        "at": newest["at"],
+        "age_seconds": now - newest["at"],
+        "session_left": newest.get("session_left"),
+        "session_resets_at": newest.get("session_resets_at"),
+        "week_left": None,
+        "week_resets_at": None,
+        "since_pct": None,
+        "used_pct": None,
+        "resets_at": None,
+    }
+    if week:
+        last_week = max(week, key=lambda r: r["at"])
+        if (last_week.get("week_resets_at") or now + 1) > now:
+            out["week_left"] = last_week["week_left"]
+            out["week_resets_at"] = last_week.get("week_resets_at")
+    if not session:
+        return out
+    end = newest.get("session_resets_at") or newest["at"] + WINDOW
+    if end > now:  # still the session that was read
+        out["resets_at"] = newest.get("session_resets_at")
+        used_before = 100.0 - newest["session_left"]
+        since = _used(steps, newest["at"], now)
+        if per_pct:
+            out["since_pct"] = round(since / per_pct, 1)
+            out["used_pct"] = round(used_before + since / per_pct, 1)
+        else:
+            out["used_pct"] = used_before
+        return out
+    # That session ended: the next one starts with the first use after it.
+    start = None
+    for t, _ in sorted(steps):
+        if end <= t <= now and (start is None or t >= start + WINDOW):
+            start = t
+    running = start is not None and start + WINDOW > now
+    if running:
+        out["resets_at"] = start + WINDOW
+    if per_pct:
+        since = _used(steps, start - 1, now) if running else 0.0
+        out["since_pct"] = out["used_pct"] = round(since / per_pct, 1)
+    elif not running:
+        out["used_pct"] = 0.0
+    return out
+
+
+def _ago(seconds: float) -> str:
+    minutes = int(seconds // 60)
+    if minutes < 60:
+        return f"{minutes}m"
+    hours = minutes // 60
+    return f"{hours}h {minutes % 60}m" if hours < 48 else f"{hours // 24}d"
+
+
+def _clock(ts: float) -> str:
+    return dt.datetime.fromtimestamp(ts).strftime("%a %H:%M")
+
+
+def describe(state: dict[str, Any]) -> tuple[str, str]:
+    """(real reading with its age, estimate of use since then) as plain sentences."""
+    parts = []
+    if state["session_left"] is not None:
+        reset = state["session_resets_at"]
+        parts.append(
+            f"session {state['session_left']:.0f}% left" + (f", resets {_clock(reset)}" if reset else "")
+        )
+    if state["week_left"] is not None:
+        reset = state["week_resets_at"]
+        parts.append(f"week {state['week_left']:.0f}% left" + (f", resets {_clock(reset)}" if reset else ""))
+    real = f"Real reading, {_ago(state['age_seconds'])} old: {'; '.join(parts) or 'no current figure'}."
+    if state["since_pct"] is not None:
+        since = f"Estimate: about {state['since_pct']:.0f}% of a session used since then."
+    elif state["session_left"] is not None:
+        since = "No estimate of use since then: no reading has enough logged use to calibrate from."
+    else:
+        since = ""
+    return real, since

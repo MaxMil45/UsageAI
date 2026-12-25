@@ -849,7 +849,7 @@ def load_antigravity_data(t3_dir: Path, now: float, lookback_days: int = 30) -> 
     """Read T3 Code's Gemini/Antigravity summary and row caches (read-only).
 
     Deduplicates rows in `usage-antigravity-cache-v1.json` by row[8] (dedup key).
-    No percentage limit exists locally for Gemini; returns tokens and API-equivalent estimate.
+    These files hold no percentage (T3 Code's usage page shows one); returns tokens and API-equivalent estimate.
     """
     summary_path = t3_dir / "usage-summary-cache-v1.json"
     ag_path = t3_dir / "usage-antigravity-cache-v1.json"

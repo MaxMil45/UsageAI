@@ -49,7 +49,7 @@ COST_RATIOS: dict[str, dict[str, Any]] = {
         "note": (
             "Approximate relative ratios (1x new input, 0.1x cache read, "
             "1.5x cache write when logged, 4x output). "
-            "No local Gemini subscription percentage is logged; this is an approximation."
+            "The Gemini percentage is not saved in the files read here; this is an approximation."
         ),
     },
 }

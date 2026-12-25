@@ -6,6 +6,8 @@ import html
 from pathlib import Path
 from typing import Any
 
+from .readings import describe
+
 from .cache import atomic_write_text
 
 _CSS = """
@@ -237,8 +239,24 @@ def render_html(snapshot: dict[str, Any], notes_stats: dict[str, int] | None = N
             "<p class='sub'>No Codex rate-limit log found on this computer.</p></div>"
         )
 
+    readings = now_info.get("readings") or {}
+    for provider, label in (("claude", "Claude"), ("codex", "ChatGPT / Codex"), ("gemini", "Gemini / Antigravity")):
+        state = readings.get(provider)
+        if not state:
+            continue
+        real, since = describe(state)
+        left = state["session_left"] if state["session_left"] is not None else state["week_left"]
+        big = f"{left:.0f}% left" if left is not None else "—"
+        tiles.insert(
+            0,
+            f"<div class='tile'><div><strong>{_esc(label)}</strong><span class='badge ok'>Real reading</span></div>"
+            f"<div class='big'>{_esc(big)}</div><p>{_esc(real)}</p><p class='sub'>{_esc(since)}</p></div>",
+        )
+
     c = now_info["claude"]
-    if c["active"]:
+    if readings.get("claude"):
+        pass  # the real reading replaces the rough estimate from old limit hits
+    elif c["active"]:
         if c["pct_high"] is not None:
             pct_line = f"~{c['pct_low']:.0f}–{c['pct_high']:.0f}%"
             bar_pct = c["pct_high"]
@@ -272,9 +290,9 @@ def render_html(snapshot: dict[str, Any], notes_stats: dict[str, int] | None = N
         cost_txt = f" · ~${g['summary_cost_usd']:.2f} API-equiv ({_esc(g['summary_days'])})" if g.get("summary_cost_usd") is not None else ""
         tiles.append(
             f"<div class='tile'>"
-            f"<div><strong>Gemini / Antigravity</strong><span class='badge neutral'>No %</span></div>"
-            f"<div class='big'>No percentage</div>"
-            f"<p class='sub'>No allowance percentage is saved locally for Gemini. From T3 Code cache.</p>"
+            f"<div><strong>Gemini / Antigravity</strong><span class='badge neutral'>No reading</span></div>"
+            f"<div class='big'>No reading</div>"
+            f"<p class='sub'>The percentage is not saved in the files this tool reads; T3 Code\'s usage page shows it. Enter it with <code>python -m usagenotes reading gemini</code>.</p>"
             f"<p>Last 5h: <strong>{_fmt_toks(t5.get('input', 0) + t5.get('output', 0))}</strong> in/out, {_fmt_toks(t5.get('cache_read', 0))} cached.</p>"
             f"<p class='sub'>Last {days}d: {_fmt_toks(tp.get('input', 0) + tp.get('output', 0))} in/out, {_fmt_toks(tp.get('cache_read', 0))} cached{cost_txt}.</p>"
             f"</div>"
@@ -283,7 +301,7 @@ def render_html(snapshot: dict[str, Any], notes_stats: dict[str, int] | None = N
         tiles.append(
             "<div class='tile'><div><strong>Gemini / Antigravity</strong>"
             "<span class='badge neutral'>No cache</span></div>"
-            "<p class='sub'>T3 Code Gemini usage caches were not found. No percentage is available.</p></div>"
+            "<p class='sub'>T3 Code Gemini usage caches were not found.</p></div>"
         )
 
     # --- Section: Where it went ---

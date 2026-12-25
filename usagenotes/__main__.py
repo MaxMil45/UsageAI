@@ -17,6 +17,15 @@ from .gh_prs import load_merged_prs
 from .notes import update_notes
 from .parsers import load_antigravity_data, load_claude_data, load_codex_data
 from .privacy import sanitize_label
+from .readings import (
+    claude_steps,
+    describe,
+    gemini_steps,
+    parse_duration,
+    record_readings,
+    sync_claude,
+    sync_gemini,
+)
 from .report import write_report
 from .t3_db import load_t3_metadata
 
@@ -83,17 +92,23 @@ def _print_summary(snapshot: dict[str, Any], report_path: Path, notes_stats: dic
     else:
         print("Claude 5 hours (estimate): no window running, nothing used")
 
+    for provider, label in (("claude", "Claude"), ("codex", "ChatGPT"), ("gemini", "Gemini")):
+        state = now_info["readings"][provider]
+        if state:
+            real, since = describe(state)
+            print(f"{label}: {real} {since}".rstrip())
+
     g = now_info["gemini"]
     if g["available"]:
         t5 = g["tokens_5h"]
         tp = g["tokens_period"]
         print(
-            f"Gemini/Antigravity: no percentage available locally "
+            f"Gemini/Antigravity: percentage not saved in the files read here (T3 Code's usage page shows it) "
             f"(5h: {t5.get('input',0)+t5.get('output',0):,} in/out, {t5.get('cache_read',0):,} cached; "
             f"{snapshot['lookback_days']}d: {tp.get('input',0)+tp.get('output',0):,} in/out)"
         )
     else:
-        print("Gemini/Antigravity: no percentage available (cache not found)")
+        print("Gemini/Antigravity: usage cache not found")
 
     rr_all = snapshot.get("rereading") or {}
     for pkey, plabel in (("claude", "Claude"), ("codex", "ChatGPT/Codex"), ("antigravity", "Gemini/Antigravity")):
@@ -126,6 +141,49 @@ def _print_summary(snapshot: dict[str, Any], report_path: Path, notes_stats: dic
     print(f"Report: {report_path}  ({elapsed:.2f}s)")
 
 
+def _reading_main(argv: list[str]) -> int:
+    """Record what a provider's own usage display shows right now."""
+    rp = argparse.ArgumentParser(prog="python -m usagenotes reading")
+    rp.add_argument("provider", choices=["claude", "codex", "gemini"])
+    for window in ("session", "week"):
+        rp.add_argument(f"--{window}-left", type=float, default=None, help="Percent left (0 = limit hit)")
+        rp.add_argument(f"--{window}-resets-in", default=None, help="e.g. 45m, 3h or 2d")
+    home = Path.home()
+    rp.add_argument("--data-dir", type=Path, default=DEFAULT_ROOT / "data")
+    rp.add_argument("--claude-dir", type=Path, default=home / ".claude" / "projects")
+    rp.add_argument("--t3-dir", type=Path, default=home / ".t3" / "userdata")
+    rp.add_argument("--now", default=None, help=argparse.SUPPRESS)
+    args = rp.parse_args(argv)
+    now = _parse_now(args.now)
+
+    reading: dict[str, Any] = {"provider": args.provider, "at": now, "source": "manual"}
+    for window in ("session", "week"):
+        left = getattr(args, f"{window}_left")
+        if left is not None:
+            if not 0 <= left <= 100:
+                rp.error(f"--{window}-left must be between 0 and 100")
+            reading[f"{window}_left"] = left
+        raw = getattr(args, f"{window}_resets_in")
+        if raw is not None:
+            wait = parse_duration(raw)
+            if wait is None:
+                rp.error(f"--{window}-resets-in must be a duration such as 45m, 3h or 2d")
+            reading[f"{window}_resets_at"] = int(now + wait)
+    if "session_left" not in reading and "week_left" not in reading:
+        rp.error("give --session-left or --week-left")
+
+    steps: list[tuple[float, float]] = []
+    if args.provider == "claude":
+        args.data_dir.mkdir(parents=True, exist_ok=True)
+        cache = load_cache(args.data_dir / "cache.json")
+        steps = claude_steps(load_claude_data(args.claude_dir, cache, now, lookback_days=30))
+    elif args.provider == "gemini":
+        steps = gemini_steps(load_antigravity_data(args.t3_dir, now))
+    record_readings(args.data_dir, args.provider, [reading], steps)
+    print(f"Recorded a {args.provider} reading.")
+    return 0
+
+
 def main(argv: list[str] | None = None) -> int:
     argv = list(sys.argv[1:] if argv is None else argv)
 
@@ -148,6 +206,10 @@ def main(argv: list[str] | None = None) -> int:
         print(f"Marked {margs.job_id} as {margs.verdict}.")
         return 0
 
+    # `python -m usagenotes reading gemini --session-left 40 --session-resets-in 3h`
+    if argv and argv[0] == "reading":
+        return _reading_main(argv[1:])
+
     parser = argparse.ArgumentParser(
         prog="python -m usagenotes",
         description="Local AI allowance & token usage monitor (read-only, private).",
@@ -162,6 +224,7 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--claude-dir", type=Path, default=home / ".claude" / "projects")
     parser.add_argument("--codex-dir", type=Path, default=home / ".codex")
     parser.add_argument("--t3-dir", type=Path, default=home / ".t3" / "userdata")
+    parser.add_argument("--gemini-dir", type=Path, default=home / ".gemini" / "antigravity")
     parser.add_argument("--now", default=None, help=argparse.SUPPRESS)
     args = parser.parse_args(argv)
 
@@ -176,6 +239,9 @@ def main(argv: list[str] | None = None) -> int:
     gemini_data = load_antigravity_data(args.t3_dir, now, lookback_days=args.days)
     t3_meta = load_t3_metadata(args.t3_dir)
     save_cache(cache_path, cache)
+    claude_data["readings"] = sync_claude(args.data_dir, claude_data)
+    codex_data["readings"] = record_readings(args.data_dir, "codex", [], [])
+    gemini_data["readings"] = sync_gemini(args.data_dir, args.gemini_dir, gemini_data, now)
 
     merged_prs = load_merged_prs(
         data_dir=args.data_dir,

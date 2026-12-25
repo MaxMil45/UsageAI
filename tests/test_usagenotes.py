@@ -439,7 +439,7 @@ class UsageNotesTests(unittest.TestCase):
                     {"type": "assistant", "timestamp": _iso(now - 7100), "cwd": r"C:\Demo\Beta", "effort": "low", "message": {"id": "m2", "model": "brand-new-model-x", "usage": {"input_tokens": 50000, "cache_read_input_tokens": 10000, "cache_creation_input_tokens": 5000, "output_tokens": 2000}, "content": []}},
                 ],
             )
-            rc = cli_main(["--no-gh", "--data-dir", str(data_dir), "--claude-dir", str(cdir), "--codex-dir", str(root / "codex"), "--t3-dir", str(root / "t3"), "--now", _iso(now)])
+            rc = cli_main(["--no-gh", "--data-dir", str(data_dir), "--claude-dir", str(cdir), "--codex-dir", str(root / "codex"), "--t3-dir", str(root / "t3"), "--gemini-dir", str(root / "gemini"), "--now", _iso(now)])
             self.assertEqual(rc, 0)
             html_text = (data_dir / "report.html").read_text(encoding="utf-8")
             self.assertNotIn("http://", html_text)

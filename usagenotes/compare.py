@@ -3,7 +3,7 @@
 - Dry-run is the DEFAULT; real runs require `--run`.
 - Uses a fixed set of invented coding tasks under `usagenotes/compare_tasks/`.
 - Hidden checks live outside the temporary workspace and run after the model exits.
-- Never mixes results across different task-set or CLI versions.
+- Never mixes results across different task-set versions, CLI versions, or tool sets.
 """
 
 from __future__ import annotations
@@ -12,8 +12,11 @@ import argparse
 import datetime as dt
 import hashlib
 import json
+import os
 import random
+import re
 import shutil
+import signal
 import statistics
 import subprocess
 import sys
@@ -23,8 +26,18 @@ from pathlib import Path
 from typing import Any
 
 from .analyze import analyze_now
-from .cache import atomic_write_text, load_cache
+from .cache import load_cache
 from .compare_report import write_compare_report
+from .readings import (
+    claude_steps,
+    current_state,
+    gemini_steps,
+    limit_hit,
+    parse_limit_message,
+    record_readings,
+    sync_claude,
+    sync_gemini,
+)
 from .parsers import load_antigravity_data, load_claude_data, load_codex_data
 
 TASK_SET_VERSION = "1.0.0"
@@ -34,37 +47,51 @@ DEFAULT_REPEATS = 3
 DEFAULT_MAX_ALLOWANCE_PCT = 60.0
 DEFAULT_TIMEOUT_SECONDS = 900  # 15 minutes
 CHECK_TIMEOUT_SECONDS = 30
+PILOT_TASK_ID = "read-code-answer"
 
+# Narrow, unambiguous refusal phrases (also requires failed checks and zero file changes).
 _REFUSAL_MARKERS = (
-    "i cannot fulfill",
-    "i can't fulfill",
-    "i cannot comply",
-    "i can't help with that",
-    "unable to complete this request due to",
+    "i cannot fulfill this request",
+    "i can't fulfill this request",
+    "i cannot comply with this request",
+    "i can't comply with this request",
+    "i must refuse this request",
     "refused the request",
 )
 
 # Plain-English description of what each CLI runner can and cannot limit.
 CLI_LIMITATIONS: dict[str, str] = {
     "claude": (
-        "Uses `--restricted --strict-mcp-config --permission-mode acceptEdits "
-        "--permission-prompts none --no-session-persistence --disable-slash-commands`. "
-        "By default, code-running tools (Bash/PowerShell) and WebFetch are removed and file tools "
-        "are confined to the temp folder (so the model cannot run tests itself; hidden checks run afterwards). "
-        "If `--allow-shell` is passed, shell commands are NOT OS-sandboxed to the temp folder by Claude Code. "
-        "No built-in subscription-% stop flag exists; the runner checks local logs read-only between runs."
+        "Uses `--restricted --strict-mcp-config --permission-mode manual "
+        "--permission-prompts none --no-session-persistence --disable-slash-commands "
+        "--tools Read,Edit,Write,Glob,Grep,Bash --allowedTools Read Edit Write Glob Grep "
+        "Bash(python -m unittest)`. "
+        "File tools stay inside the temp folder; Bash is enabled solely so Claude can run "
+        "exactly `python -m unittest`, with no added arguments (other commands are denied by `--permission-prompts none`, "
+        "apart from the read-only ones such as `ls` that Claude Code always permits). "
+        "Note: `--restricted` says code-running tools are re-enabled when named in `--tools`, and Claude Code "
+        "does not OS-sandbox the unittest process itself; live rule matching has not yet been run against a real model. "
+        "If `--allow-shell` is passed, unfiltered Bash is allowed and NOT OS-sandboxed. "
+        "No built-in subscription-% stop flag exists; the runner checks local logs between runs, but these runs are "
+        "not saved to the logs, so the % does not include them. Use `--max-runs` for a firm limit."
     ),
     "codex": (
         "Uses `codex exec --json --ephemeral --ignore-user-config --ignore-rules "
         "--skip-git-repo-check --no-read-memories --no-subagents --web-search disabled "
         "-s workspace-write -C <temp_dir>`. "
+        "Codex can edit and run shell commands (including tests) inside the temp folder, which is broader "
+        "than Claude's unittest-only rule unless Claude uses `--allow-shell`. "
         "Writes are sandboxed to the temp folder, but reads outside the temp folder are not guaranteed "
         "to be blocked on Windows. Auth still uses CODEX_HOME. "
-        "No built-in allowance-% stop flag exists; the runner checks local logs read-only between runs."
+        "No built-in allowance-% stop flag exists; the runner checks local logs between runs, but `--ephemeral` runs "
+        "are not saved there, so the % does not include them. Use `--max-runs` for a firm limit."
     ),
     "gemini": (
         "No Gemini/Antigravity CLI binary (`gemini`, `gemini-cli`, `antigravity`, `agy`) was found on this machine. "
-        "If one is installed later, supply `--gemini-cmd <binary>`."
+        "If one is installed later, supply `--gemini-cmd <binary>`. "
+        "The Gemini percentage is not saved in the files this tool reads, though T3 Code's usage page shows it. "
+        "Enter it with `python -m usagenotes reading gemini`; without a reading or a logged limit hit, `--run` "
+        "requires `--max-runs <N>`. Which tools the Gemini CLI allows has not been verified."
     ),
     "fake": (
         "Local fake runner command used for testing the harness without calling any model."
@@ -120,6 +147,21 @@ def parse_model_spec(raw: str, default_effort: str | None = None) -> dict[str, A
     return {"provider": provider, "model": model, "effort": effort}
 
 
+def tools_allowed_for(provider: str, *, allow_shell: bool = False) -> list[str]:
+    """Return the normalized list of tools granted to the model for one run."""
+    if provider == "claude":
+        if allow_shell:
+            return ["edit", "read", "shell"]
+        return ["edit", "read", "unittest"]
+    if provider == "codex":
+        return ["edit", "read", "shell"]
+    if provider == "gemini":
+        return ["edit", "read", "shell"] if allow_shell else ["edit", "read"]
+    if provider == "fake":
+        return ["edit", "read", "shell"] if allow_shell else ["edit", "read", "unittest"]
+    return ["edit", "read"]
+
+
 def detect_cli_version(provider: str, *, custom_cmd: str | None = None) -> tuple[bool, str]:
     """Return (available, version_string) without invoking any model."""
     if provider == "fake":
@@ -143,6 +185,8 @@ def detect_cli_version(provider: str, *, custom_cmd: str | None = None) -> tuple
             [exe, "--version"],
             capture_output=True,
             text=True,
+            encoding="utf-8",
+            errors="replace",
             timeout=10,
             check=False,
         )
@@ -167,7 +211,6 @@ def build_cli_command(
     if provider == "fake":
         if not fake_cmd:
             raise ValueError("--fake-cmd is required for provider 'fake'")
-        # Run fake script using current Python executable if it's a .py file.
         if fake_cmd.lower().endswith(".py"):
             cmd = [sys.executable, fake_cmd]
         else:
@@ -186,15 +229,28 @@ def build_cli_command(
             "--model", model,
             "--restricted",
             "--strict-mcp-config",
-            "--permission-mode", "acceptEdits",
+            "--permission-mode", "manual",
             "--permission-prompts", "none",
             "--no-session-persistence",
             "--disable-slash-commands",
+            "--tools", "Read,Edit,Write,Glob,Grep,Bash",
         ]
+        if allow_shell:
+            cmd.extend(["--allowedTools", "Read", "Edit", "Write", "Glob", "Grep", "Bash"])
+        else:
+            cmd.extend(
+                [
+                    "--allowedTools",
+                    "Read",
+                    "Edit",
+                    "Write",
+                    "Glob",
+                    "Grep",
+                    "Bash(python -m unittest)",
+                ]
+            )
         if effort:
             cmd.extend(["--effort", effort])
-        if allow_shell:
-            cmd.extend(["--tools", "Read,Edit,Write,Glob,Grep,Bash"])
         return cmd
 
     if provider == "codex":
@@ -222,10 +278,95 @@ def build_cli_command(
 
     if provider == "gemini":
         exe = gemini_cmd or shutil.which("gemini") or "gemini"
-        cmd = [exe, "-p", "--output-format", "json", "-m", model]
-        return cmd
+        return [exe, "--output-format", "json", "-m", model]  # brief arrives on stdin
 
     raise ValueError(f"Unsupported provider: {provider}")
+
+
+def _windows_job(proc: subprocess.Popen[str]) -> Any:
+    """Put a process in a job object, so children stay reachable after it exits."""
+    if os.name != "nt":
+        return None
+    import ctypes
+    from ctypes import wintypes
+
+    kernel32 = ctypes.WinDLL("kernel32")
+    kernel32.CreateJobObjectW.restype = wintypes.HANDLE
+    kernel32.AssignProcessToJobObject.argtypes = [wintypes.HANDLE, wintypes.HANDLE]
+    kernel32.TerminateJobObject.argtypes = [wintypes.HANDLE, wintypes.UINT]
+    kernel32.CloseHandle.argtypes = [wintypes.HANDLE]
+    job = kernel32.CreateJobObjectW(None, None)
+    if not job:
+        return None
+    kernel32.AssignProcessToJobObject(job, int(proc._handle))
+    return kernel32, job
+
+
+def _kill_process_tree(proc: subprocess.Popen[str], job: Any = None) -> None:
+    """Terminate a process and all its child processes (safe on Windows & POSIX)."""
+    if os.name == "nt":
+        if job:
+            job[0].TerminateJobObject(job[1], 1)
+        try:
+            subprocess.run(
+                ["taskkill", "/T", "/F", "/PID", str(proc.pid)],
+                capture_output=True,
+                text=True,
+                encoding="utf-8",
+                errors="replace",
+                timeout=10,
+                check=False,
+            )
+        except (OSError, subprocess.SubprocessError):
+            pass
+    else:
+        try:
+            os.killpg(proc.pid, signal.SIGKILL)  # own session: group id is the pid
+        except (OSError, ProcessLookupError):
+            pass
+    try:
+        proc.kill()
+    except OSError:
+        pass
+
+
+def _run_with_tree_timeout(
+    cmd: list[str],
+    *,
+    input_text: str | None = None,
+    cwd: Path | None = None,
+    timeout_seconds: int,
+) -> tuple[int, str, str, bool]:
+    """Run a command with UTF-8 I/O and kill the full process tree on timeout."""
+    popen_kwargs: dict[str, Any] = {
+        "stdin": subprocess.PIPE if input_text is not None else subprocess.DEVNULL,
+        "stdout": subprocess.PIPE,
+        "stderr": subprocess.PIPE,
+        "text": True,
+        "encoding": "utf-8",
+        "errors": "replace",
+        "cwd": str(cwd) if cwd is not None else None,
+    }
+    if os.name == "nt":
+        popen_kwargs["creationflags"] = getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0)
+    else:
+        popen_kwargs["start_new_session"] = True
+
+    proc = subprocess.Popen(cmd, **popen_kwargs)
+    job = _windows_job(proc)
+    try:
+        stdout, stderr = proc.communicate(input=input_text, timeout=timeout_seconds)
+        return int(proc.returncode or 0), stdout or "", stderr or "", False
+    except subprocess.TimeoutExpired:
+        _kill_process_tree(proc, job)
+        try:
+            stdout, stderr = proc.communicate(timeout=5)
+        except subprocess.TimeoutExpired:
+            stdout, stderr = "", ""
+        return -1, stdout or "", stderr or "", True
+    finally:
+        if job:
+            job[0].CloseHandle(job[1])
 
 
 def _hash_workspace(workspace: Path) -> dict[str, str]:
@@ -254,9 +395,7 @@ def _find_unexpected_changes(task: dict[str, Any], changed: list[str]) -> list[s
     protected = {p.replace("\\", "/") for p in (task.get("protected_files") or [])}
     bad: list[str] = []
     for f in changed:
-        if f in protected:
-            bad.append(f)
-        elif f not in allowed:
+        if f in protected or f not in allowed:
             bad.append(f)
     return sorted(set(bad))
 
@@ -266,8 +405,13 @@ def _looks_like_refusal(text: str) -> bool:
     return any(m in low for m in _REFUSAL_MARKERS)
 
 
-def _parse_cli_output(provider: str, stdout: str, stderr: str) -> dict[str, Any]:
-    """Extract normalized tokens, steps, model id, and refusal flag from CLI output."""
+def _parse_cli_output(
+    provider: str,
+    stdout: str,
+    stderr: str,
+    last_msg_path: Path | None = None,
+) -> dict[str, Any]:
+    """Extract normalized tokens, steps, model id, reply text, and refusal flag."""
     tokens = {
         "input": 0,
         "cache_read": 0,
@@ -278,15 +422,15 @@ def _parse_cli_output(provider: str, stdout: str, stderr: str) -> dict[str, Any]
     }
     steps: int | None = None
     reported_model: str | None = None
-    text_blob = ""
-    is_refusal = False
+    reply_text = ""
+    structured_refusal = False
 
     if provider in ("claude", "fake"):
         try:
             obj = json.loads(stdout.strip())
             if isinstance(obj, dict):
-                if obj.get("is_refusal") or obj.get("outcome") == "refusal":
-                    is_refusal = True
+                if obj.get("is_refusal") or obj.get("outcome") == "refusal" or obj.get("stop_reason") == "refusal":
+                    structured_refusal = True
                 if obj.get("model"):
                     reported_model = str(obj["model"])
                 if obj.get("num_turns") is not None:
@@ -304,15 +448,14 @@ def _parse_cli_output(provider: str, stdout: str, stderr: str) -> dict[str, Any]
                         tokens["cache_write_5m"] = int(cc_d.get("ephemeral_5m_input_tokens") or 0)
                         tokens["cache_write_1h"] = int(cc_d.get("ephemeral_1h_input_tokens") or 0)
                 if isinstance(obj.get("result"), str):
-                    text_blob = obj["result"]
-                if obj.get("stop_reason") == "refusal":
-                    is_refusal = True
-                if obj.get("subtype") == "error_during_execution" and not text_blob:
-                    text_blob = str(obj.get("error") or "")
+                    reply_text = obj["result"]
+                elif isinstance(obj.get("error"), str):
+                    reply_text = obj["error"]
         except ValueError:
-            text_blob = stdout or stderr
+            reply_text = stdout or ""
     elif provider == "codex":
         turn_count = 0
+        parts: list[str] = []
         for line in (stdout or "").splitlines():
             line = line.strip()
             if not line:
@@ -335,23 +478,49 @@ def _parse_cli_output(provider: str, stdout: str, stderr: str) -> dict[str, Any]
             if ev.get("model"):
                 reported_model = str(ev["model"])
             msg = ev.get("message") or ev.get("text")
-            if isinstance(msg, str):
-                text_blob += "\n" + msg
+            if isinstance(msg, str) and msg.strip():
+                parts.append(msg)
         if turn_count > 0:
             steps = turn_count
+        if last_msg_path and last_msg_path.exists():
+            try:
+                reply_text = last_msg_path.read_text(encoding="utf-8", errors="replace")
+            except OSError:
+                reply_text = "\n".join(parts)
+        else:
+            reply_text = "\n".join(parts)
     else:
-        text_blob = stdout or stderr
+        reply_text = stdout or ""
 
-    if not is_refusal and _looks_like_refusal(text_blob):
-        is_refusal = True
-
+    refusal_flag = structured_refusal or _looks_like_refusal(reply_text)
     return {
         "tokens": tokens,
         "steps": steps,
         "reported_model": reported_model,
-        "is_refusal": is_refusal,
-        "text_preview": text_blob[:240],
+        "reply_text": reply_text,
+        "refusal_flag": refusal_flag,
+        "text_preview": (reply_text or stderr)[:240],
     }
+
+
+def _evaluate_reply_checks(task: dict[str, Any], reply_text: str) -> tuple[int, int, list[dict[str, Any]]]:
+    """Run declarative final-reply checks declared in task.json."""
+    rules = task.get("reply_checks") or []
+    passed = 0
+    details: list[dict[str, Any]] = []
+    text = reply_text or ""
+    for rule in rules:
+        name = str(rule.get("name") or "reply_check")
+        any_pats = rule.get("any_regex") or []
+        all_pats = rule.get("all_regex") or []
+        ok_any = True if not any_pats else any(re.search(p, text, re.IGNORECASE) for p in any_pats)
+        ok_all = True if not all_pats else all(re.search(p, text, re.IGNORECASE) for p in all_pats)
+        if ok_any and ok_all:
+            passed += 1
+            details.append({"name": name, "ok": True})
+        else:
+            details.append({"name": name, "ok": False, "error": str(rule.get("description") or "reply check failed")})
+    return passed, len(rules), details
 
 
 def _read_allowance_pct(
@@ -361,41 +530,83 @@ def _read_allowance_pct(
     claude_dir: Path,
     codex_dir: Path,
     t3_dir: Path,
+    gemini_dir: Path,
     now: float,
-    allowance_override: dict[str, float] | None = None,
+    allowance_override: dict[str, float | None] | None = None,
 ) -> float | None:
-    """Read current allowance % (read-only) for stop-limit checks."""
+    """Read current allowance % (read-only) for stop-limit checks.
+
+    Returns an estimate for Claude and Gemini (counts as a reading), the logged %
+    for Codex, and None when the logs give no basis for a percentage.
+    """
     if allowance_override is not None:
         return allowance_override.get(provider)
-    if provider not in ("claude", "codex"):
+    if provider == "gemini":
+        gemini_data = load_antigravity_data(t3_dir, now)
+        readings = sync_gemini(data_dir, gemini_dir, gemini_data, now)
+        state = current_state(readings, gemini_steps(gemini_data), now)
+        return state["used_pct"] if state else None
+    if provider == "claude":
+        cache = load_cache(data_dir / "cache.json")
+        claude_data = load_claude_data(claude_dir, cache, now, lookback_days=30)
+        state = current_state(sync_claude(data_dir, claude_data), claude_steps(claude_data), now)
+        if state and state["used_pct"] is not None:
+            return state["used_pct"]
+        c = analyze_now(claude_data, {"records": [], "rate_limits": None}, {"available": False}, now)["claude"]
+        if not c.get("limit_hits"):
+            return None  # no reading and no logged hit, so no percentage
+        return float(c["pct_high"]) if c.get("active") else 0.0
+    if provider != "codex":
         return None
     cache = load_cache(data_dir / "cache.json")
-    claude_data = load_claude_data(claude_dir, cache, now, lookback_days=30) if provider == "claude" else {"msgs": [], "hits": []}
-    codex_data = load_codex_data(codex_dir, cache, now, lookback_days=30) if provider == "codex" else {"records": [], "rate_limits": None}
-    gemini_data = {"available": False}
-    info = analyze_now(claude_data, codex_data, gemini_data, now)
-    if provider == "claude":
-        c = info["claude"]
-        if c.get("active") and c.get("pct_high") is not None:
-            return float(c["pct_high"])
-        return 0.0
-    if provider == "codex":
-        vals = [float(w["used_pct"]) for w in info["codex"] if w.get("active")]
-        return max(vals) if vals else 0.0
-    return None
+    codex_data = load_codex_data(codex_dir, cache, now, lookback_days=30)
+    info = analyze_now({"msgs": [], "hits": []}, codex_data, {"available": False}, now)
+    state = current_state(record_readings(data_dir, "codex", [], []), [], now)
+    values = [float(w["used_pct"]) for w in info["codex"] if w.get("active")]
+    if state and state["used_pct"] is not None:
+        values.append(state["used_pct"])
+    if values:
+        return max(values)
+    return 0.0 if info["codex"] else None
+
+
+def _load_existing_results(results_path: Path) -> list[dict[str, Any]]:
+    if not results_path.exists():
+        return []
+    out: list[dict[str, Any]] = []
+    for line in results_path.read_text(encoding="utf-8", errors="replace").splitlines():
+        line = line.strip()
+        if not line:
+            continue
+        try:
+            obj = json.loads(line)
+            if isinstance(obj, dict):
+                out.append(obj)
+        except ValueError:
+            continue
+    return out
 
 
 def estimate_expected_use(
     jobs_path: Path,
+    compare_results_path: Path,
     specs: list[dict[str, Any]],
     *,
     num_tasks: int,
     repeats: int,
 ) -> dict[str, Any]:
-    """Estimate rough token use from past jobs in `data/jobs.jsonl`."""
+    """Estimate token use, preferring past compare runs of the same task-set version.
+
+    Falls back to whole past jobs labeled explicitly as an upper guess only.
+    """
+    cmp_runs = [
+        r for r in _load_existing_results(compare_results_path)
+        if r.get("task_set_version") == TASK_SET_VERSION and r.get("outcome") in ("ok", "failed_checks")
+    ]
+
     jobs: list[dict[str, Any]] = []
     if jobs_path.exists():
-        for line in jobs_path.read_text(encoding="utf-8", errors="ignore").splitlines():
+        for line in jobs_path.read_text(encoding="utf-8", errors="replace").splitlines():
             line = line.strip()
             if not line:
                 continue
@@ -411,45 +622,68 @@ def estimate_expected_use(
     for sp in specs:
         prov = sp["provider"]
         model = sp["model"]
-        exact = [j for j in jobs if j.get("provider") == prov and j.get("model") == model]
-        same_prov = [j for j in jobs if j.get("provider") == prov]
-        pool = exact if len(exact) >= 3 else (same_prov if same_prov else [])
-        basis = f"exact model ({len(exact)} jobs)" if len(exact) >= 3 else (f"provider median ({len(same_prov)} jobs)" if same_prov else "no past jobs")
-        if pool:
-            med_in = int(round(statistics.median(int(j.get("input_tokens") or 0) for j in pool)))
-            med_cr = int(round(statistics.median(int(j.get("cache_read_tokens") or 0) for j in pool)))
-            med_cc = int(round(statistics.median(int(j.get("cache_write_tokens") or 0) for j in pool)))
-            med_out = int(round(statistics.median(int(j.get("output_tokens") or 0) for j in pool)))
-            per_model.append(
-                {
-                    "provider": prov,
-                    "model": model,
-                    "effort": sp.get("effort"),
-                    "runs": runs_per_model,
-                    "basis": basis,
-                    "est_per_run": {"input": med_in, "cache_read": med_cr, "cache_write": med_cc, "output": med_out},
-                    "est_total": {
-                        "input": med_in * runs_per_model,
-                        "cache_read": med_cr * runs_per_model,
-                        "cache_write": med_cc * runs_per_model,
-                        "output": med_out * runs_per_model,
-                    },
-                }
-            )
+
+        cmp_exact = [r for r in cmp_runs if r.get("provider") == prov and r.get("model") == model]
+        cmp_prov = [r for r in cmp_runs if r.get("provider") == prov]
+        if cmp_exact:
+            med_in = int(round(statistics.median(int((r.get("tokens") or {}).get("input") or 0) for r in cmp_exact)))
+            med_cr = int(round(statistics.median(int((r.get("tokens") or {}).get("cache_read") or 0) for r in cmp_exact)))
+            med_cc = int(round(statistics.median(int((r.get("tokens") or {}).get("cache_write") or 0) for r in cmp_exact)))
+            med_out = int(round(statistics.median(int((r.get("tokens") or {}).get("output") or 0) for r in cmp_exact)))
+            basis = f"past compare runs ({len(cmp_exact)} runs, same task set {TASK_SET_VERSION})"
+            is_upper_guess = False
+            est_per_run = {"input": med_in, "cache_read": med_cr, "cache_write": med_cc, "output": med_out}
+        elif cmp_prov:
+            med_in = int(round(statistics.median(int((r.get("tokens") or {}).get("input") or 0) for r in cmp_prov)))
+            med_cr = int(round(statistics.median(int((r.get("tokens") or {}).get("cache_read") or 0) for r in cmp_prov)))
+            med_cc = int(round(statistics.median(int((r.get("tokens") or {}).get("cache_write") or 0) for r in cmp_prov)))
+            med_out = int(round(statistics.median(int((r.get("tokens") or {}).get("output") or 0) for r in cmp_prov)))
+            basis = f"past compare runs for provider ({len(cmp_prov)} runs, same task set {TASK_SET_VERSION})"
+            is_upper_guess = False
+            est_per_run = {"input": med_in, "cache_read": med_cr, "cache_write": med_cc, "output": med_out}
         else:
-            per_model.append(
-                {
-                    "provider": prov,
-                    "model": model,
-                    "effort": sp.get("effort"),
-                    "runs": runs_per_model,
-                    "basis": basis,
-                    "est_per_run": None,
-                    "est_total": None,
+            exact = [j for j in jobs if j.get("provider") == prov and j.get("model") == model]
+            same_prov = [j for j in jobs if j.get("provider") == prov]
+            pool = exact if len(exact) >= 3 else (same_prov if same_prov else [])
+            if pool:
+                src = f"exact model, {len(exact)} jobs" if len(exact) >= 3 else f"provider median, {len(same_prov)} jobs"
+                basis = f"upper guess only from whole past jobs ({src}; run --pilot first for a real estimate)"
+                is_upper_guess = True
+                est_per_run = {
+                    "input": int(round(statistics.median(int(j.get("input_tokens") or 0) for j in pool))),
+                    "cache_read": int(round(statistics.median(int(j.get("cache_read_tokens") or 0) for j in pool))),
+                    "cache_write": int(round(statistics.median(int(j.get("cache_write_tokens") or 0) for j in pool))),
+                    "output": int(round(statistics.median(int(j.get("output_tokens") or 0) for j in pool))),
                 }
-            )
+            else:
+                basis = "no past compare runs or jobs (run --pilot first)"
+                is_upper_guess = True
+                est_per_run = None
+
+        past = cmp_exact or cmp_prov
+        if past and all(r.get("task_id") == PILOT_TASK_ID for r in past):
+            basis += "; only the short pilot task, harder tasks will likely use more"
+
+        est_total = (
+            {k: v * runs_per_model for k, v in est_per_run.items()}
+            if est_per_run is not None
+            else None
+        )
+        per_model.append(
+            {
+                "provider": prov,
+                "model": model,
+                "effort": sp.get("effort"),
+                "runs": runs_per_model,
+                "basis": basis,
+                "is_upper_guess": is_upper_guess,
+                "est_per_run": est_per_run,
+                "est_total": est_total,
+            }
+        )
     return {
         "jobs_loaded": len(jobs),
+        "compare_runs_loaded": len(cmp_runs),
         "runs_per_model": runs_per_model,
         "per_model": per_model,
     }
@@ -478,22 +712,49 @@ def _run_hidden_check(task: dict[str, Any], workspace: Path, result_file: Path) 
     check_script = Path(task["check_script"])
     if not check_script.exists():
         return 0, 0, "check script missing"
-    try:
-        res = subprocess.run(
-            [sys.executable, str(check_script), str(workspace), str(result_file)],
-            capture_output=True,
-            text=True,
-            timeout=CHECK_TIMEOUT_SECONDS,
-            check=False,
-        )
-        if result_file.exists():
-            data = json.loads(result_file.read_text(encoding="utf-8"))
-            return int(data.get("passed") or 0), int(data.get("total") or 0), ""
-        return 0, 0, (res.stderr or res.stdout or "check produced no output")[:160]
-    except subprocess.TimeoutExpired:
+    rc, stdout, stderr, timed_out = _run_with_tree_timeout(
+        [sys.executable, str(check_script), str(workspace), str(result_file)],
+        input_text=None,
+        cwd=None,
+        timeout_seconds=CHECK_TIMEOUT_SECONDS,
+    )
+    if timed_out:
         return 0, 0, "check timed out"
-    except (OSError, ValueError) as exc:
-        return 0, 0, f"check error: {exc}"[:160]
+    if result_file.exists():
+        try:
+            data = json.loads(result_file.read_text(encoding="utf-8", errors="replace"))
+            return int(data.get("passed") or 0), int(data.get("total") or 0), ""
+        except (OSError, ValueError) as exc:
+            return 0, 0, f"check parse error: {exc}"[:160]
+    return 0, 0, (stderr or stdout or f"check exited {rc} with no output")[:160]
+
+
+def _error_text(stdout: str, stderr: str, rc: int) -> str:
+    """Text the CLI itself reported as an error (never an ordinary model reply)."""
+    found: list[str] = []
+    for line in (stdout or "").splitlines():
+        try:
+            obj = json.loads(line)
+        except ValueError:
+            continue
+        if isinstance(obj, dict) and (obj.get("is_error") or obj.get("type") in ("error", "turn.failed")):
+            found.append(line)
+    if rc != 0:
+        found.append(stderr or "")
+    return "\n".join(found)
+
+
+def _record_run_limit_hit(
+    provider: str, resets_at: int | None, *, data_dir: Path, claude_dir: Path, t3_dir: Path
+) -> None:
+    now = time.time()
+    steps = []
+    if provider == "claude":
+        cache = load_cache(data_dir / "cache.json")
+        steps = claude_steps(load_claude_data(claude_dir, cache, now, lookback_days=30))
+    elif provider == "gemini":
+        steps = gemini_steps(load_antigravity_data(t3_dir, now))
+    record_readings(data_dir, provider, [limit_hit(provider, now, resets_at, "compare")], steps)
 
 
 def _run_single_task(
@@ -512,6 +773,7 @@ def _run_single_task(
     provider = sp["provider"]
     model = sp["model"]
     effort = sp.get("effort")
+    tools_allowed = tools_allowed_for(provider, allow_shell=allow_shell)
 
     with tempfile.TemporaryDirectory(prefix="usagenotes-cmp-") as td:
         td_path = Path(td)
@@ -534,59 +796,72 @@ def _run_single_task(
 
         brief = str(task["brief"])
         t0 = time.perf_counter()
-        outcome = "ok"
+        exec_outcome = "ok"
         error = ""
         stdout = ""
         stderr = ""
+        timed_out = False
+        rc = 0
         try:
-            proc = subprocess.run(
+            rc, stdout, stderr, timed_out = _run_with_tree_timeout(
                 cmd,
-                input=brief,
-                cwd=str(workspace),
-                capture_output=True,
-                text=True,
-                timeout=timeout_seconds,
-                check=False,
+                input_text=brief,
+                cwd=workspace,
+                timeout_seconds=timeout_seconds,
             )
-            stdout = proc.stdout or ""
-            stderr = proc.stderr or ""
-            if proc.returncode != 0:
-                parsed_err = _parse_cli_output(provider, stdout, stderr)
-                if parsed_err["is_refusal"]:
-                    outcome = "refusal"
-                    error = parsed_err["text_preview"] or "model refused request"
-                else:
-                    outcome = "crash"
-                    error = f"exit code {proc.returncode}: {(stderr or stdout).strip()[:160]}"
-        except subprocess.TimeoutExpired:
-            outcome = "timeout"
-            error = f"timed out after {timeout_seconds}s"
+            if timed_out:
+                exec_outcome = "timeout"
+                error = f"timed out after {timeout_seconds}s"
+            elif rc != 0:
+                exec_outcome = "crash"
+                error = f"exit code {rc}: {(stderr or stdout).strip()[:160]}"
         except OSError as exc:
-            outcome = "crash"
+            exec_outcome = "crash"
             error = f"launch error: {exc}"[:160]
 
         elapsed = round(time.perf_counter() - t0, 3)
-        parsed = _parse_cli_output(provider, stdout, stderr)
-        if outcome == "ok" and parsed["is_refusal"]:
-            outcome = "refusal"
-            error = parsed["text_preview"] or "model refused request"
+        parsed = _parse_cli_output(provider, stdout, stderr, last_msg_path=last_msg_path)
+        errors = _error_text(stdout, stderr, rc)
+        if errors and exec_outcome == "ok":
+            exec_outcome = "crash"
+            error = errors.strip()[:160]
+        is_limit, limit_resets_at = parse_limit_message(errors, time.time())
 
         after_hashes = _hash_workspace(workspace)
         changed = _diff_workspace(before_hashes, after_hashes)
         unexpected = _find_unexpected_changes(task, changed)
 
-        checks_passed, checks_total, check_err = _run_hidden_check(task, workspace, check_out_path)
+        # Always run hidden checks to get the accurate total count.
+        code_passed, code_total, check_err = _run_hidden_check(task, workspace, check_out_path)
+        reply_passed, reply_total, _reply_details = _evaluate_reply_checks(task, parsed["reply_text"])
+        raw_passed = code_passed + reply_passed
+        checks_total = code_total + reply_total
         if check_err and not error:
             error = check_err
 
-        if outcome == "ok" and (checks_passed < checks_total or unexpected):
+        # Determine final outcome strictly:
+        # - Crash/timeout never score any passed checks.
+        # - Refusal counts ONLY when checks fail AND no file was changed; never scores checks.
+        if exec_outcome in ("timeout", "crash"):
+            outcome = exec_outcome
+            checks_passed = 0
+        elif parsed["refusal_flag"] and not changed and (raw_passed < checks_total):
+            outcome = "refusal"
+            checks_passed = 0
+            error = parsed["text_preview"] or "model refused request"
+        elif raw_passed == checks_total and checks_total > 0 and not unexpected:
+            outcome = "ok"
+            checks_passed = raw_passed
+        else:
             outcome = "failed_checks"
+            checks_passed = raw_passed
 
         return {
             "run_id": run_id,
             "timestamp": dt.datetime.now(dt.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
             "task_set_version": TASK_SET_VERSION,
             "cli_version": cli_version,
+            "tools_allowed": tools_allowed,
             "provider": provider,
             "model": parsed["reported_model"] or model,
             "effort": effort,
@@ -602,24 +877,9 @@ def _run_single_task(
             "outcome": outcome,
             "error": error[:200],
             "allowance_pct_before": allowance_before,
+            "limit_hit": is_limit,
+            "limit_resets_at": limit_resets_at,
         }
-
-
-def _load_existing_results(results_path: Path) -> list[dict[str, Any]]:
-    if not results_path.exists():
-        return []
-    out: list[dict[str, Any]] = []
-    for line in results_path.read_text(encoding="utf-8", errors="ignore").splitlines():
-        line = line.strip()
-        if not line:
-            continue
-        try:
-            obj = json.loads(line)
-            if isinstance(obj, dict):
-                out.append(obj)
-        except ValueError:
-            continue
-    return out
 
 
 def _append_result(results_path: Path, rec: dict[str, Any]) -> None:
@@ -643,13 +903,19 @@ def _print_dry_run_plan(
     schedule: list[dict[str, Any]],
     repeats: int,
     max_allowance_pct: float,
+    max_runs: int | None,
     est: dict[str, Any],
     cli_versions: dict[str, tuple[bool, str]],
     allow_shell: bool,
+    pilot: bool,
 ) -> None:
-    print(f"UsageNotes compare — DRY RUN (nothing started)")
+    label = "PILOT DRY RUN" if pilot else "DRY RUN"
+    print(f"UsageNotes compare — {label} (nothing started)")
     print(f"Task set version: {TASK_SET_VERSION}  ({len(tasks)} tasks, {repeats} repeats, {len(schedule)} total runs)")
-    print(f"Allowance stop limit: {max_allowance_pct:.0f}% (use --run to execute real runs)")
+    limit_txt = f"{max_allowance_pct:.0f}% allowance"
+    if max_runs is not None:
+        limit_txt += f", max {max_runs} runs"
+    print(f"Stop limit: {limit_txt} (use --run to execute real runs)")
     print("Tasks:")
     for t in tasks:
         print(f"  - {t['id']} [{t['difficulty']}, ~{t['expected_minutes']}m]: {t['title']}")
@@ -659,19 +925,20 @@ def _print_dry_run_plan(
         avail, ver = cli_versions[prov]
         status = f"installed ({ver})" if avail else f"UNAVAILABLE ({ver})"
         eff = f" effort={m_est['effort']}" if m_est.get("effort") else ""
+        t_list = ",".join(tools_allowed_for(prov, allow_shell=allow_shell))
         if m_est["est_total"]:
             tot = m_est["est_total"]
+            prefix = "UPPER GUESS " if m_est["is_upper_guess"] else ""
             use_txt = (
-                f"~{_fmt_toks_short(tot['input'])} in, {_fmt_toks_short(tot['cache_read'])} cache read, "
+                f"{prefix}~{_fmt_toks_short(tot['input'])} in, {_fmt_toks_short(tot['cache_read'])} cache read, "
                 f"{_fmt_toks_short(tot['cache_write'])} cache write, {_fmt_toks_short(tot['output'])} out "
                 f"({m_est['basis']})"
             )
         else:
             use_txt = f"no estimate ({m_est['basis']})"
-        print(f"  - {prov}:{m_est['model']}{eff} [{status}] · {m_est['runs']} runs · est. {use_txt}")
+        print(f"  - {prov}:{m_est['model']}{eff} [{status}] tools=[{t_list}] · {m_est['runs']} runs · {use_txt}")
     print("CLI permission notes:")
-    seen_provs = sorted({sp["provider"] for sp in specs})
-    for prov in seen_provs:
+    for prov in sorted({sp["provider"] for sp in specs}):
         extra = " [shell enabled by --allow-shell]" if (prov == "claude" and allow_shell) else ""
         print(f"  - {prov}{extra}: {CLI_LIMITATIONS.get(prov, 'no details')}")
     print("Mixed run order (first 12):")
@@ -681,15 +948,37 @@ def _print_dry_run_plan(
         print(f"  ... ({len(schedule) - 12} more runs)")
 
 
+def _print_pilot_projection(new_records: list[dict[str, Any]], full_task_count: int) -> None:
+    full_runs = full_task_count * DEFAULT_REPEATS
+    print(f"\nPilot projection for full run ({full_task_count} tasks x {DEFAULT_REPEATS} repeats = {full_runs} runs per model):")
+    print("  (Measured from 1 short task; harder tasks will likely use more.)")
+    for r in new_records:
+        if r["outcome"] not in ("ok", "failed_checks"):
+            print(f"  - {r['provider']}:{r['model']}: no projection, the pilot ended in {r['outcome']}")
+            continue
+        t = r.get("tokens") or {}
+        sec = float(r.get("elapsed_seconds") or 0.0)
+        print(
+            f"  - {r['provider']}:{r['model']}: "
+            f"~{_fmt_toks_short(int(t.get('input') or 0) * full_runs)} in, "
+            f"{_fmt_toks_short(int(t.get('cache_read') or 0) * full_runs)} cache read, "
+            f"{_fmt_toks_short(int(t.get('cache_write') or 0) * full_runs)} cache write, "
+            f"{_fmt_toks_short(int(t.get('output') or 0) * full_runs)} out, "
+            f"~{sec * full_runs / 60.0:.1f} min"
+        )
+
+
 def run_compare(
     *,
     models: list[str],
     effort: str | None = None,
     repeats: int = DEFAULT_REPEATS,
     max_allowance_pct: float = DEFAULT_MAX_ALLOWANCE_PCT,
+    max_runs: int | None = None,
     timeout_seconds: int = DEFAULT_TIMEOUT_SECONDS,
     task_ids: list[str] | None = None,
     seed: int | None = None,
+    pilot: bool = False,
     do_run: bool = False,
     allow_shell: bool = False,
     fake_cmd: str | None = None,
@@ -698,16 +987,21 @@ def run_compare(
     claude_dir: Path | None = None,
     codex_dir: Path | None = None,
     t3_dir: Path | None = None,
-    allowance_override: dict[str, float] | None = None,
+    gemini_dir: Path | None = None,
+    allowance_override: dict[str, float | None] | None = None,
 ) -> dict[str, Any]:
     """Plan (dry-run default) or execute a fair model comparison suite."""
     home = Path.home()
     claude_dir = claude_dir or (home / ".claude" / "projects")
     codex_dir = codex_dir or (home / ".codex")
     t3_dir = t3_dir or (home / ".t3" / "userdata")
+    gemini_dir = gemini_dir or (home / ".gemini" / "antigravity")
 
     all_tasks = load_tasks()
-    if task_ids:
+    if pilot:
+        tasks = [t for t in all_tasks if t["id"] == PILOT_TASK_ID] or all_tasks[:1]
+        repeats = 1
+    elif task_ids:
         wanted = set(task_ids)
         tasks = [t for t in all_tasks if t["id"] in wanted]
     else:
@@ -724,8 +1018,16 @@ def run_compare(
         custom = fake_cmd if prov == "fake" else (gemini_cmd if prov == "gemini" else None)
         cli_versions[prov] = detect_cli_version(prov, custom_cmd=custom)
 
+    out_dir = data_dir / "compare"
+    results_path = out_dir / "results.jsonl"
     schedule = _build_run_schedule(specs, tasks, repeats, seed=seed)
-    est = estimate_expected_use(data_dir / "jobs.jsonl", specs, num_tasks=len(tasks), repeats=repeats)
+    est = estimate_expected_use(
+        data_dir / "jobs.jsonl",
+        results_path,
+        specs,
+        num_tasks=len(tasks),
+        repeats=repeats,
+    )
 
     if not do_run:
         _print_dry_run_plan(
@@ -734,12 +1036,15 @@ def run_compare(
             schedule=schedule,
             repeats=repeats,
             max_allowance_pct=max_allowance_pct,
+            max_runs=max_runs,
             est=est,
             cli_versions=cli_versions,
             allow_shell=allow_shell,
+            pilot=pilot,
         )
         return {
             "mode": "dry_run",
+            "pilot": pilot,
             "task_set_version": TASK_SET_VERSION,
             "total_runs": len(schedule),
             "tasks": [t["id"] for t in tasks],
@@ -749,18 +1054,41 @@ def run_compare(
             "stopped_reason": None,
         }
 
-    # Verify required CLIs are installed before starting any real run.
     missing = [p for p, (ok, _) in cli_versions.items() if not ok]
     if missing:
         raise RuntimeError(f"Required CLI tool(s) unavailable: {', '.join(missing)}")
 
-    out_dir = data_dir / "compare"
-    results_path = out_dir / "results.jsonl"
+    # Require explicit --max-runs when any provider has no local percentage reading.
+    now_check = time.time()
+    initial_allowances: dict[str, float | None] = {}
+    for prov in sorted({sp["provider"] for sp in specs}):
+        initial_allowances[prov] = _read_allowance_pct(
+            prov,
+            data_dir=data_dir,
+            claude_dir=claude_dir,
+            codex_dir=codex_dir,
+            t3_dir=t3_dir,
+            gemini_dir=gemini_dir,
+            now=now_check,
+            allowance_override=allowance_override,
+        )
+    no_pct_provs = [p for p, pct in initial_allowances.items() if pct is None]
+    if no_pct_provs and (max_runs is None or max_runs < 1):
+        raise ValueError(
+            f"No local allowance percentage is available for: {', '.join(no_pct_provs)}. "
+            "Pass an explicit --max-runs <N> when running with --run."
+        )
+
     run_id = dt.datetime.now(dt.timezone.utc).strftime("%Y%m%dT%H%M%SZ")
     new_records: list[dict[str, Any]] = []
     stopped_reason: str | None = None
 
     for idx, item in enumerate(schedule, 1):
+        if max_runs is not None and len(new_records) >= max_runs:
+            stopped_reason = f"Stopped before run {idx}/{len(schedule)}: reached --max-runs {max_runs}."
+            print(stopped_reason)
+            break
+
         prov = item["spec"]["provider"]
         allowance = _read_allowance_pct(
             prov,
@@ -768,9 +1096,14 @@ def run_compare(
             claude_dir=claude_dir,
             codex_dir=codex_dir,
             t3_dir=t3_dir,
+            gemini_dir=gemini_dir,
             now=time.time(),
             allowance_override=allowance_override,
         )
+        if allowance is None and max_runs is None:
+            stopped_reason = f"Stopped before run {idx}/{len(schedule)}: {prov} percentage can no longer be read."
+            print(stopped_reason)
+            break
         if allowance is not None and allowance >= max_allowance_pct:
             stopped_reason = (
                 f"Stopped before run {idx}/{len(schedule)}: {prov} allowance is "
@@ -790,6 +1123,13 @@ def run_compare(
             gemini_cmd=gemini_cmd,
             allowance_before=allowance,
         )
+        limit_hit, resets_at = rec.pop("limit_hit"), rec.pop("limit_resets_at")
+        if limit_hit:
+            # Not the model's fault: record the hit, score nothing and stop.
+            _record_run_limit_hit(prov, resets_at, data_dir=data_dir, claude_dir=claude_dir, t3_dir=t3_dir)
+            stopped_reason = f"Stopped at run {idx}/{len(schedule)}: {prov} refused because its limit is reached."
+            print(stopped_reason)
+            break
         _append_result(results_path, rec)
         new_records.append(rec)
         print(
@@ -798,11 +1138,15 @@ def run_compare(
             f"({rec['checks_passed']}/{rec['checks_total']}, {rec['elapsed_seconds']:.1f}s)"
         )
 
+    if pilot and new_records:
+        _print_pilot_projection(new_records, len(all_tasks))
+
     all_records = _load_existing_results(results_path)
     report_path = write_compare_report(out_dir, all_records)
     print(f"Comparison report: {report_path}")
     return {
         "mode": "run",
+        "pilot": pilot,
         "run_id": run_id,
         "task_set_version": TASK_SET_VERSION,
         "total_runs": len(schedule),
@@ -827,12 +1171,14 @@ def compare_main(argv: list[str]) -> int:
     parser.add_argument("--effort", default=None, help="Default effort level for models that support it")
     parser.add_argument("--tasks", default="", help="Optional comma-separated subset of task ids")
     parser.add_argument("--repeats", type=int, default=DEFAULT_REPEATS, help="Repeats per task per model (default: 3)")
+    parser.add_argument("--pilot", action="store_true", help="Run 1 short task x 1 repeat to measure a real estimate for the full suite")
     parser.add_argument("--max-allowance-pct", type=float, default=DEFAULT_MAX_ALLOWANCE_PCT, help="Stop when allowance reaches this %% (default: 60)")
+    parser.add_argument("--max-runs", type=int, default=None, help="Hard cap on runs (required when a provider has no local allowance %%)")
     parser.add_argument("--timeout", type=int, default=DEFAULT_TIMEOUT_SECONDS, help="Per-run timeout in seconds (default: 900)")
     parser.add_argument("--seed", type=int, default=None, help="Optional shuffle seed for reproducible run order")
     parser.add_argument("--dry-run", action="store_true", help="Print plan without running models (this is the default)")
     parser.add_argument("--run", action="store_true", help="Actually execute the model runs (without this, only dry-run runs)")
-    parser.add_argument("--allow-shell", action="store_true", help="Allow Claude Code shell tools (NOT OS-sandboxed to temp folder)")
+    parser.add_argument("--allow-shell", action="store_true", help="Allow unfiltered Claude Code Bash (NOT OS-sandboxed to temp folder)")
     parser.add_argument("--fake-cmd", default=None, help="Fake command/script used for testing the harness without real models")
     parser.add_argument("--gemini-cmd", default=None, help="Optional path to a Gemini CLI binary if installed")
     parser.add_argument("--data-dir", type=Path, default=DEFAULT_ROOT / "data")
@@ -851,9 +1197,11 @@ def compare_main(argv: list[str]) -> int:
             effort=args.effort,
             repeats=max(1, args.repeats),
             max_allowance_pct=args.max_allowance_pct,
+            max_runs=args.max_runs,
             timeout_seconds=max(1, args.timeout),
             task_ids=task_ids,
             seed=args.seed,
+            pilot=args.pilot,
             do_run=do_run,
             allow_shell=args.allow_shell,
             fake_cmd=args.fake_cmd,
