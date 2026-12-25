@@ -195,6 +195,67 @@ def _reading_main(argv: list[str]) -> int:
     return 0
 
 
+def load_snapshot(
+    args: argparse.Namespace,
+    now: float,
+    *,
+    gh_enabled: bool = True,
+    stop_at: float = STOP_AT,
+    include_reviews: bool = True,
+) -> tuple[dict[str, Any], dict[str, Any]]:
+    """Load local logs, cached PRs, readings, actions, and plan into one snapshot."""
+    args.data_dir.mkdir(parents=True, exist_ok=True)
+    cache_path = args.data_dir / "cache.json"
+    cache = load_cache(cache_path)
+
+    claude_data = load_claude_data(args.claude_dir, cache, now, lookback_days=args.days)
+    codex_data = load_codex_data(args.codex_dir, cache, now, lookback_days=args.days)
+    gemini_data = load_antigravity_data(args.t3_dir, now, lookback_days=args.days)
+    t3_meta = load_t3_metadata(args.t3_dir)
+    save_cache(cache_path, cache)
+    sync_claude(args.data_dir, claude_data)
+    sync_gemini(args.data_dir, args.gemini_dir, gemini_data, now)
+    for provider, data, steps_of in (
+        ("claude", claude_data, claude_steps),
+        ("codex", codex_data, codex_steps),
+        ("gemini", gemini_data, gemini_steps),
+    ):
+        data["readings"] = sync_t3(args.data_dir, args.t3_dir, provider, steps_of(data), now)
+
+    merged_prs = load_merged_prs(
+        data_dir=args.data_dir,
+        since_ts=now - args.days * 86400,
+        known_repos=set(claude_data.get("pr_repos") or []),
+        enabled=gh_enabled,
+        now=now,
+    )
+    marks = _load_marks(args.data_dir)
+    snapshot = build_snapshot(
+        claude_data=claude_data,
+        codex_data=codex_data,
+        gemini_data=gemini_data,
+        merged_prs=merged_prs,
+        marks=marks,
+        now=now,
+        lookback_days=args.days,
+        t3_meta=t3_meta,
+    )
+    if include_reviews:
+        snapshot["reviews"] = summarize(load_reviews(args.data_dir))
+    snapshot["actions"] = load_actions(args.claude_dir, args.data_dir, now, args.days)
+    snapshot["plan"] = build_plan(
+        snapshot,
+        {
+            "claude": (claude_data["readings"], claude_steps(claude_data)),
+            "codex": (codex_data["readings"], codex_steps(codex_data)),
+            "gemini": (gemini_data["readings"], gemini_steps(gemini_data)),
+        },
+        now,
+        stop_at,
+    )
+    return snapshot, merged_prs
+
+
 def main(argv: list[str] | None = None) -> int:
     argv = list(sys.argv[1:] if argv is None else argv)
 
@@ -224,6 +285,11 @@ def main(argv: list[str] | None = None) -> int:
     # `python -m usagenotes review MyRepo#12 --model NAME --fault wording:review:"unclear"`
     if argv and argv[0] == "review":
         return review_main(argv[1:], DEFAULT_ROOT / "data", time.time())
+
+    # `python -m usagenotes check "message"` checks a draft before sending it.
+    if argv and argv[0] == "check":
+        from .check import check_main
+        return check_main(argv[1:], DEFAULT_ROOT / "data")
 
     # `python -m usagenotes plan` shows what fits in the allowance that is left.
     plan_only = bool(argv) and argv[0] == "plan"
@@ -257,55 +323,11 @@ def main(argv: list[str] | None = None) -> int:
 
     t0 = time.perf_counter()
     now = _parse_now(args.now)
-    args.data_dir.mkdir(parents=True, exist_ok=True)
-    cache_path = args.data_dir / "cache.json"
-    cache = load_cache(cache_path)
-
-    claude_data = load_claude_data(args.claude_dir, cache, now, lookback_days=args.days)
-    codex_data = load_codex_data(args.codex_dir, cache, now, lookback_days=args.days)
-    gemini_data = load_antigravity_data(args.t3_dir, now, lookback_days=args.days)
-    t3_meta = load_t3_metadata(args.t3_dir)
-    save_cache(cache_path, cache)
-    sync_claude(args.data_dir, claude_data)
-    sync_gemini(args.data_dir, args.gemini_dir, gemini_data, now)
-    for provider, data, steps_of in (
-        ("claude", claude_data, claude_steps),
-        ("codex", codex_data, codex_steps),
-        ("gemini", gemini_data, gemini_steps),
-    ):
-        data["readings"] = sync_t3(args.data_dir, args.t3_dir, provider, steps_of(data), now)
-
-    merged_prs = load_merged_prs(
-        data_dir=args.data_dir,
-        since_ts=now - args.days * 86400,
-        known_repos=set(claude_data.get("pr_repos") or []),
-        enabled=not args.no_gh,
-        now=now,
-    )
-    marks = _load_marks(args.data_dir)
-
-    snapshot = build_snapshot(
-        claude_data=claude_data,
-        codex_data=codex_data,
-        gemini_data=gemini_data,
-        merged_prs=merged_prs,
-        marks=marks,
-        now=now,
-        lookback_days=args.days,
-        t3_meta=t3_meta,
-    )
-
-    snapshot["reviews"] = summarize(load_reviews(args.data_dir))
-    snapshot["actions"] = load_actions(args.claude_dir, args.data_dir, now, args.days)
-    snapshot["plan"] = build_plan(
-        snapshot,
-        {
-            "claude": (claude_data["readings"], claude_steps(claude_data)),
-            "codex": (codex_data["readings"], codex_steps(codex_data)),
-            "gemini": (gemini_data["readings"], gemini_steps(gemini_data)),
-        },
+    snapshot, merged_prs = load_snapshot(
+        args,
         now,
-        args.stop_at if plan_only else STOP_AT,
+        gh_enabled=not args.no_gh,
+        stop_at=args.stop_at if plan_only else STOP_AT,
     )
 
     # Write per-job records (data/jobs.jsonl) for future model comparisons.
