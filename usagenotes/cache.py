@@ -7,7 +7,7 @@ import os
 from pathlib import Path
 from typing import Any
 
-CACHE_SCHEMA_VERSION = 2
+CACHE_SCHEMA_VERSION = 4
 
 
 def atomic_write_text(path: Path, content: str) -> None:

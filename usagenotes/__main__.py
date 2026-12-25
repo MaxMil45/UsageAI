@@ -18,6 +18,7 @@ from .notes import update_notes
 from .parsers import load_antigravity_data, load_claude_data, load_codex_data
 from .privacy import sanitize_label
 from .report import write_report
+from .t3_db import load_t3_metadata
 
 DEFAULT_ROOT = Path(__file__).resolve().parent.parent
 
@@ -151,6 +152,7 @@ def main(argv: list[str] | None = None) -> int:
     claude_data = load_claude_data(args.claude_dir, cache, now, lookback_days=args.days)
     codex_data = load_codex_data(args.codex_dir, cache, now, lookback_days=args.days)
     gemini_data = load_antigravity_data(args.t3_dir, now, lookback_days=args.days)
+    t3_meta = load_t3_metadata(args.t3_dir)
     save_cache(cache_path, cache)
 
     merged_prs = load_merged_prs(
@@ -170,13 +172,18 @@ def main(argv: list[str] | None = None) -> int:
         marks=marks,
         now=now,
         lookback_days=args.days,
+        t3_meta=t3_meta,
     )
 
     # Write per-job records (data/jobs.jsonl) for future model comparisons.
     jobs_lines = [json.dumps(exportable_job_record(j), ensure_ascii=False) for j in snapshot["jobs"]]
     atomic_write_text(args.data_dir / "jobs.jsonl", ("\n".join(jobs_lines) + "\n") if jobs_lines else "")
 
-    notes_stats = None if args.no_notes else update_notes(args.data_dir, snapshot["jobs"])
+    notes_stats = (
+        None
+        if args.no_notes
+        else update_notes(args.data_dir, snapshot["jobs"], gh_status=str(merged_prs.get("status") or "ok"))
+    )
     report_path = write_report(args.data_dir, snapshot, notes_stats)
     elapsed = time.perf_counter() - t0
 

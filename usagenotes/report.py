@@ -408,17 +408,19 @@ def render_html(snapshot: dict[str, Any], notes_stats: dict[str, int] | None = N
 
     # --- Section: Recent jobs & notes ---
     job_rows = []
-    for j in snapshot["jobs"][:15]:
+    for j in snapshot["jobs"][:20]:
         mark = j.get("mark")
         mark_txt = f"{mark['verdict']}" if isinstance(mark, dict) and mark.get("verdict") else j.get("outcome", "unknown")
-        proj_txt = j.get("project") or "—"
+        proj_txt = j.get("project") or "Unknown"
+        psrc = j.get("project_source") or ""
+        sb = f"{j['sent_back']}" if j.get("sent_back") is not None else "—"
         unit_sym = "u" if j["provider"] == "claude" else "M"
         job_rows.append(
             f"<tr><td><code>{_esc(j['job_id'])}</code></td>"
             f"<td>{_esc(j['date'])}</td>"
-            f"<td>{_esc(proj_txt)}: {_esc(j['title'])}</td>"
+            f"<td>{_esc(proj_txt)} <span class='sub'>({_esc(psrc)})</span><br>{_esc(j['title'])}</td>"
             f"<td class='num'>{j['units']:.2f} {_esc(unit_sym)}</td>"
-            f"<td>{_esc(j['top_kind'])}</td>"
+            f"<td class='num'>{_esc(sb)}</td>"
             f"<td>{_esc(mark_txt)}</td></tr>"
         )
     ns_line = ""
@@ -469,7 +471,7 @@ def render_html(snapshot: dict[str, Any], notes_stats: dict[str, int] | None = N
 
 <section id="models">
   <h2>3. By model and effort (medians)</h2>
-  <div class="note"><strong>Models got different jobs, so this is not a fair test.</strong> New model names work automatically with no code change. Empty cells mean the log does not record that field. Active time is estimated by summing gaps of 5 minutes or less between steps (longer pauses count as waiting for you). Per-job records are saved in <code>data/jobs.jsonl</code>.</div>
+  <div class="note"><strong>Models got different jobs, so this is not a fair test.</strong> New model names work automatically with no code change. Empty cells mean the log does not record that field. Active time uses T3 Code's completed run times when available, otherwise sums gaps of 5 minutes or less between steps (source stored per job in <code>data/jobs.jsonl</code>).</div>
   {models_effort_table}
 </section>
 
@@ -491,7 +493,7 @@ def render_html(snapshot: dict[str, Any], notes_stats: dict[str, int] | None = N
   <p class="sub">Plain-English entries are saved in <code>data/notes.md</code>.{_esc(ns_line)} Edited entries are never overwritten.</p>
   <div class="table-wrap">
     <table>
-      <thead><tr><th>Job ID</th><th>Date</th><th>Project / Thread</th><th class="num">Cost</th><th>Main work</th><th>Verdict</th></tr></thead>
+      <thead><tr><th>Job ID</th><th>Date</th><th>Project (source) / Thread</th><th class="num">Cost</th><th class="num">Sent back</th><th>Outcome</th></tr></thead>
       <tbody>{''.join(job_rows) if job_rows else '<tr><td colspan="6" class="sub">No jobs yet.</td></tr>'}</tbody>
     </table>
   </div>

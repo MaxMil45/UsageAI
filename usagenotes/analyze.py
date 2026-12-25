@@ -8,11 +8,194 @@ import statistics
 from typing import Any
 
 from .classify import KIND_RULES, KINDS
+from .privacy import BRIEF_BOILERPLATE_WORDS, is_scratch_project
 
 HOUR = 3600
 MIN_JOBS_PER_WORD = 8
 MIN_ELAPSED_FOR_PACE = 300  # 5 minutes
 ACTIVE_GAP_CAP_SECONDS = 300  # Gaps > 5 min are treated as waiting for the user
+MIN_WORD_DIFF_PCT = 20.0  # Hide weak word associations below +/-20%
+
+
+def _norm_project_name(raw: str | None, canonical: dict[str, str]) -> str | None:
+    if not raw or is_scratch_project(raw):
+        return None
+    low = raw.strip().lower()
+    if low in canonical:
+        return canonical[low]
+    return raw.strip()[:48]
+
+
+def _resolve_project(
+    *,
+    folder_counts: dict[str, int] | None,
+    tied_prs: list[dict[str, Any]],
+    t3_project: str | None,
+    cwd_project: str | None,
+    total_tool_calls: int,
+    orch_tool_calls: int,
+    child_count: int,
+    canonical: dict[str, str],
+) -> tuple[str | None, str]:
+    """Resolve (project_name_or_None, source) without ever returning a scratch id.
+
+    Order:
+      1. Folders the job's own tool calls used (or Orchestration if mostly managing jobs)
+      2. Job's own PR link
+      3. T3 Code project (if non-scratch)
+      4. cwd (if non-scratch)
+      5. Orchestration (if managing jobs) else Unknown (None)
+    """
+    # Match tool path segments strictly against known real project names (runtime-derived)
+    # so parent container folders and tool install paths are never picked as a project.
+    clean_folders: dict[str, int] = {}
+    for name, cnt in (folder_counts or {}).items():
+        low = name.strip().lower()
+        if low in canonical:
+            canon = canonical[low]
+            clean_folders[canon] = clean_folders.get(canon, 0) + int(cnt or 0)
+    # Fallback only if NO known repo matched AND folder_counts looks like a single non-scratch folder.
+    if not clean_folders and folder_counts:
+        # In unit tests or repos not yet in T3/GitHub, pick top segment only if no canonical list exists.
+        if not canonical:
+            for name, cnt in folder_counts.items():
+                norm = _norm_project_name(name, canonical)
+                if norm:
+                    clean_folders[norm] = clean_folders.get(norm, 0) + int(cnt or 0)
+
+    is_orch = (
+        child_count >= 2
+        or (total_tool_calls >= 3 and (orch_tool_calls / total_tool_calls) >= 0.35)
+        or (len(clean_folders) >= 3 and orch_tool_calls >= 2)
+    )
+
+    t3_clean = _norm_project_name(t3_project, canonical)
+    cwd_clean = _norm_project_name(cwd_project, canonical)
+
+    # If the thread is mostly managing other jobs across scratch/multiple repos, label Orchestration.
+    if is_orch and not cwd_clean and not t3_clean:
+        return "Orchestration", "orchestration"
+    if child_count >= 2 and len(clean_folders) >= 2:
+        return "Orchestration", "orchestration"
+
+    # 1. Most-used repo folder from the job's own tool calls.
+    if clean_folders:
+        top_folder, top_cnt = max(clean_folders.items(), key=lambda kv: kv[1])
+        total_fc = sum(clean_folders.values())
+        if len(clean_folders) >= 3 and orch_tool_calls >= 1 and top_cnt < total_fc * 0.55:
+            return "Orchestration", "orchestration"
+        return top_folder, "folders"
+
+    # 2. Job's own PR link (created / pr-link / branch / linked).
+    pr_repo_counts: collections.Counter[str] = collections.Counter()
+    for pr in tied_prs:
+        repo = str(pr.get("repo") or "")
+        if "/" in repo:
+            rname = _norm_project_name(repo.split("/")[-1], canonical)
+            if rname:
+                pr_repo_counts[rname] += 1
+    if pr_repo_counts:
+        top_pr_proj = pr_repo_counts.most_common(1)[0][0]
+        if len(pr_repo_counts) >= 3 and is_orch:
+            return "Orchestration", "orchestration"
+        return top_pr_proj, "pr_link"
+
+    # 3. T3 Code project.
+    if t3_clean:
+        return t3_clean, "t3_project"
+
+    # 4. Working directory (cwd).
+    if cwd_clean:
+        return cwd_clean, "cwd"
+
+    # 5. Orchestration fallback or Unknown.
+    if is_orch:
+        return "Orchestration", "orchestration"
+    return None, "unknown"
+
+
+def _merge_tied_prs(
+    log_prs: list[dict[str, Any]] | None,
+    t3_prs: list[dict[str, Any]] | None,
+    gh_pr_states: dict[str, dict[str, Any]],
+    is_orchestration: bool,
+) -> list[dict[str, Any]]:
+    """Combine PRs strictly tied to this job and enrich their state (merged/open/closed)."""
+    combined: dict[str, dict[str, Any]] = {}
+
+    def _add(item: dict[str, Any], allow_agent_source: bool) -> None:
+        repo = str(item.get("repo") or "").strip()
+        num = item.get("number")
+        if not repo or num is None:
+            return
+        source = str(item.get("source") or "")
+        if not allow_agent_source and source == "agent":
+            return
+        key = f"{repo.lower()}#{int(num)}"
+        gh_info = gh_pr_states.get(key)
+        state = str(item.get("state") or "unknown").lower()
+        url = str(item.get("url") or f"https://github.com/{repo}/pull/{int(num)}")
+        if gh_info:
+            gh_state = str(gh_info.get("state") or "unknown").lower()
+            if gh_state in ("merged", "open", "closed"):
+                state = gh_state
+            if gh_info.get("url"):
+                url = str(gh_info["url"])
+        existing = combined.get(key)
+        if existing:
+            if existing["state"] == "unknown" and state in ("merged", "open", "closed"):
+                existing["state"] = state
+            return
+        combined[key] = {
+            "repo": repo,
+            "number": int(num),
+            "url": url,
+            "state": state if state in ("merged", "open", "closed") else "unknown",
+            "source": source,
+        }
+
+    for pr in log_prs or []:
+        _add(pr, True)
+    for pr in t3_prs or []:
+        # On orchestration threads, ignore watched/agent-linked PRs from other jobs.
+        _add(pr, allow_agent_source=not is_orchestration)
+    return list(combined.values())
+
+
+def _derive_outcome_from_prs(mark: dict[str, Any] | None, tied_prs: list[dict[str, Any]]) -> str:
+    if isinstance(mark, dict) and mark.get("verdict") in ("useful", "not-useful"):
+        return str(mark["verdict"])
+    states = {p.get("state") for p in tied_prs}
+    if "merged" in states:
+        return "merged PR"
+    if "open" in states:
+        return "open PR"
+    if "closed" in states:
+        return "closed PR"
+    return "unknown"
+
+
+def _pr_state_counts(tied_prs: list[dict[str, Any]]) -> dict[str, int]:
+    c = collections.Counter(p.get("state") for p in tied_prs)
+    return {
+        "merged": c["merged"],
+        "open": c["open"],
+        "closed": c["closed"],
+        "unknown": c["unknown"],
+    }
+
+
+def _find_t3_info(t3_by_native: dict[str, dict[str, Any]], session_id: str) -> dict[str, Any] | None:
+    if not t3_by_native or not session_id:
+        return None
+    if session_id in t3_by_native:
+        return t3_by_native[session_id]
+    # Fallback prefix match for truncated ids if unique.
+    if len(session_id) >= 8:
+        matches = [v for k, v in t3_by_native.items() if k.startswith(session_id)]
+        if len(matches) == 1:
+            return matches[0]
+    return None
 
 
 def _iso_utc(ts: float | None) -> str | None:
@@ -393,16 +576,35 @@ def build_jobs(
     claude_data: dict[str, Any],
     codex_data: dict[str, Any],
     gemini_data: dict[str, Any] | None,
+    t3_meta: dict[str, Any] | None,
     period_start: float,
     now: float,
     merged_prs: dict[str, Any],
     marks: dict[str, Any],
 ) -> list[dict[str, Any]]:
-    """Build finished & active job records for notes, marks, model comparisons, and word comparisons."""
+    """Build per-job records using tool folders, tied PRs, and read-only T3 metadata."""
     jobs: list[dict[str, Any]] = []
-    by_proj_prs = merged_prs.get("by_project") or {}
+    gh_pr_states = merged_prs.get("pr_states") or {}
+    t3_by_native = (t3_meta or {}).get("by_native_id") or {}
 
-    # Claude jobs grouped by session id within period.
+    # Canonical project names from T3 Code + GitHub PR repos.
+    canonical: dict[str, str] = {}
+    for pname in (t3_meta or {}).get("project_names") or []:
+        if not is_scratch_project(pname):
+            canonical[pname.lower()] = pname
+    for pr_info in gh_pr_states.values():
+        repo = str(pr_info.get("repo") or "")
+        if "/" in repo:
+            rn = repo.split("/")[-1]
+            if not is_scratch_project(rn):
+                canonical.setdefault(rn.lower(), rn)
+    for repo in claude_data.get("pr_repos") or []:
+        if "/" in repo:
+            rn = repo.split("/")[-1]
+            if not is_scratch_project(rn):
+                canonical.setdefault(rn.lower(), rn)
+
+    # --- Claude jobs ---
     claude_by_sess: dict[str, list[dict[str, Any]]] = collections.defaultdict(list)
     for m in claude_data.get("msgs") or []:
         if m["ts"] >= period_start:
@@ -417,10 +619,11 @@ def build_jobs(
         timestamps = [m["ts"] for m in smsgs]
         first_ts = min(timestamps)
         last_ts = max(timestamps)
-        active_s = _estimate_active_seconds(timestamps)
         model_counts = collections.Counter(m["model"] for m in smsgs)
         top_model = model_counts.most_common(1)[0][0]
-        effort = _top_effort([m.get("effort") for m in smsgs])
+        sess = claude_sessions.get(sid) or {}
+        t3_info = _find_t3_info(t3_by_native, sid)
+        effort = _top_effort([m.get("effort") for m in smsgs]) or (t3_info.get("effort") if t3_info else None)
         kind_u = collections.Counter()
         for m in smsgs:
             u = m["units"]
@@ -428,32 +631,69 @@ def build_jobs(
             kind_u["chat history read again"] += ucr
             kind_u[m["kind"]] += max(0.0, u - ucr)
         top_kind = kind_u.most_common(1)[0][0]
-        sess = claude_sessions.get(sid) or {}
-        proj = sess.get("project") or smsgs[0].get("project") or "unknown"
-        title = sess.get("title") or smsgs[0].get("title") or sid[:8]
+
+        log_prs = sess.get("pr_links") or []
+        t3_prs = t3_info.get("prs") if t3_info else []
+        child_count = int(t3_info.get("child_count") or 0) if t3_info else 0
+        total_tc = int(sess.get("total_tool_calls") or 0)
+        orch_tc = int(sess.get("orch_tool_calls") or 0)
+        pre_proj, proj_src = _resolve_project(
+            folder_counts=sess.get("folder_counts"),
+            tied_prs=log_prs + (t3_prs or []),
+            t3_project=t3_info.get("project") if t3_info else None,
+            cwd_project=sess.get("project"),
+            total_tool_calls=total_tc,
+            orch_tool_calls=orch_tc,
+            child_count=child_count,
+            canonical=canonical,
+        )
+        tied_prs = _merge_tied_prs(log_prs, t3_prs, gh_pr_states, is_orchestration=(pre_proj == "Orchestration"))
+        title = (t3_info.get("title") if t3_info and t3_info.get("title") else None) or sess.get("title") or sid[:8]
+
+        # Active time: prefer T3 completed run durations when available.
+        t3_active = t3_info.get("active_seconds") if t3_info else None
+        if t3_active is not None:
+            active_s: float | None = float(t3_active)
+            active_src: str | None = "t3_runs"
+        else:
+            active_s = _estimate_active_seconds(timestamps)
+            active_src = "gap_estimate" if active_s is not None else None
+
         user_turns = int(sess.get("user_turns") or 0)
+        t3_runs = int(t3_info.get("total_runs") or 0) if t3_info else 0
+        if user_turns > 0:
+            turns: int | None = user_turns
+        elif t3_runs > 0:
+            turns = t3_runs
+        else:
+            turns = None
+        if t3_runs >= 1:
+            sent_back: int | None = max(0, t3_runs - 1)
+            sent_back_src: str | None = "t3_runs"
+        elif user_turns >= 1:
+            sent_back = max(0, user_turns - 1)
+            sent_back_src = "log_turns"
+        else:
+            sent_back = None
+            sent_back_src = None
+
         date_tag = dt.datetime.fromtimestamp(first_ts).strftime("%Y%m%d")
         job_id = f"claude-{sid[:8]}-{date_tag}"
-        finished = (now - last_ts) >= 30 * 60
-        proj_prs = by_proj_prs.get(proj.lower(), [])
-        pr_count = (
-            len(
-                [p for p in proj_prs if p.get("merged_at", "")[:10] >= dt.datetime.fromtimestamp(first_ts, dt.timezone.utc).strftime("%Y-%m-%d")]
-            )
-            if merged_prs.get("status") == "ok"
-            else None
-        )
         mark = marks.get(job_id)
+        pr_states = _pr_state_counts(tied_prs)
         jobs.append(
             {
                 "job_id": job_id,
                 "provider": "claude",
                 "session_id": sid,
-                "project": proj,
+                "project": pre_proj,
+                "project_source": proj_src,
                 "title": title,
                 "model": top_model,
                 "effort": effort,
-                "turns": user_turns if user_turns > 0 else None,
+                "turns": turns,
+                "sent_back": sent_back,
+                "sent_back_source": sent_back_src,
                 "msg_count": len(smsgs),
                 "length_bucket": _length_bucket(len(smsgs)),
                 "units": round(total_u, 2),
@@ -463,23 +703,26 @@ def build_jobs(
                 "cache_write_tokens": sum(int(m.get("cache_create") or 0) for m in smsgs),
                 "output_tokens": sum(int(m.get("output") or 0) for m in smsgs),
                 "top_kind": top_kind,
-                "has_subagents": bool(sess.get("has_subagents")),
+                "has_subagents": bool(sess.get("has_subagents")) or child_count > 0,
                 "first_ts": first_ts,
                 "last_ts": last_ts,
                 "start_time": _iso_utc(first_ts),
                 "end_time": _iso_utc(last_ts),
                 "active_seconds": active_s,
+                "active_time_source": active_src,
                 "date": dt.datetime.fromtimestamp(last_ts).strftime("%Y-%m-%d"),
-                "finished": finished,
-                "pr_count": pr_count,
-                "outcome": _derive_outcome(mark, pr_count or 0),
+                "finished": (now - last_ts) >= 30 * 60,
+                "tied_prs": tied_prs,
+                "pr_states": pr_states,
+                "pr_count": len(tied_prs),
+                "outcome": _derive_outcome_from_prs(mark, tied_prs),
                 "words": sess.get("words") or {},
                 "mark": mark,
                 "unit_label": "est. units",
             }
         )
 
-    # Codex jobs (summary entries for notes, marks, and model comparisons).
+    # --- Codex jobs ---
     codex_by_sess: dict[str, list[dict[str, Any]]] = collections.defaultdict(list)
     for r in codex_data.get("records") or []:
         if r["ts"] >= period_start:
@@ -493,9 +736,10 @@ def build_jobs(
         timestamps = [r["ts"] for r in srecs]
         first_ts = min(timestamps)
         last_ts = max(timestamps)
-        active_s = _estimate_active_seconds(timestamps)
         top_model = collections.Counter(r["model"] for r in srecs).most_common(1)[0][0]
-        effort = _top_effort([r.get("effort") for r in srecs])
+        sess = codex_sessions.get(sid) or {}
+        t3_info = _find_t3_info(t3_by_native, sid)
+        effort = _top_effort([r.get("effort") for r in srecs]) or (t3_info.get("effort") if t3_info else None)
         kind_w = collections.Counter()
         for r in srecs:
             w = (r["input"] + 0.1 * r["cache_read"] + 1.5 * r["cache_create"] + 4.0 * r["output"]) / 1e6
@@ -503,33 +747,65 @@ def build_jobs(
             kind_w["chat history read again"] += wcr
             kind_w[r["kind"]] += max(0.0, w - wcr)
         top_kind = kind_w.most_common(1)[0][0]
-        sess = codex_sessions.get(sid) or {}
-        proj = sess.get("project") or srecs[0].get("project") or "unknown"
-        title = sess.get("title") or srecs[0].get("title") or sid[:8]
+
+        log_prs = sess.get("pr_links") or []
+        t3_prs = t3_info.get("prs") if t3_info else []
+        child_count = int(t3_info.get("child_count") or 0) if t3_info else 0
+        pre_proj, proj_src = _resolve_project(
+            folder_counts=sess.get("folder_counts"),
+            tied_prs=log_prs + (t3_prs or []),
+            t3_project=t3_info.get("project") if t3_info else None,
+            cwd_project=sess.get("project"),
+            total_tool_calls=int(sess.get("total_tool_calls") or 0),
+            orch_tool_calls=int(sess.get("orch_tool_calls") or 0),
+            child_count=child_count,
+            canonical=canonical,
+        )
+        tied_prs = _merge_tied_prs(log_prs, t3_prs, gh_pr_states, is_orchestration=(pre_proj == "Orchestration"))
+        title = (
+            (t3_info.get("title") if t3_info and t3_info.get("title") else None)
+            or (f"{pre_proj} ({sid.replace('-', '')[-8:]})" if pre_proj else f"codex-{sid.replace('-', '')[-8:]}")
+        )
+
+        t3_active = t3_info.get("active_seconds") if t3_info else None
+        if t3_active is not None:
+            active_s = float(t3_active)
+            active_src = "t3_runs"
+        else:
+            active_s = _estimate_active_seconds(timestamps)
+            active_src = "gap_estimate" if active_s is not None else None
+
         user_turns = int(sess.get("user_turns") or 0)
+        t3_runs = int(t3_info.get("total_runs") or 0) if t3_info else 0
+        turns = user_turns if user_turns > 0 else (t3_runs if t3_runs > 0 else None)
+        if t3_runs >= 1:
+            sent_back = max(0, t3_runs - 1)
+            sent_back_src = "t3_runs"
+        elif user_turns >= 1:
+            sent_back = max(0, user_turns - 1)
+            sent_back_src = "log_turns"
+        else:
+            sent_back = None
+            sent_back_src = None
+
         date_tag = dt.datetime.fromtimestamp(first_ts).strftime("%Y%m%d")
         codex_short = sid.replace("-", "")[-8:]
         job_id = f"codex-{codex_short}-{date_tag}"
-        finished = (now - last_ts) >= 30 * 60
-        proj_prs = by_proj_prs.get(proj.lower(), [])
-        pr_count = (
-            len(
-                [p for p in proj_prs if p.get("merged_at", "")[:10] >= dt.datetime.fromtimestamp(first_ts, dt.timezone.utc).strftime("%Y-%m-%d")]
-            )
-            if merged_prs.get("status") == "ok"
-            else None
-        )
         mark = marks.get(job_id)
+        pr_states = _pr_state_counts(tied_prs)
         jobs.append(
             {
                 "job_id": job_id,
                 "provider": "codex",
                 "session_id": sid,
-                "project": proj,
+                "project": pre_proj,
+                "project_source": proj_src,
                 "title": title,
                 "model": top_model,
                 "effort": effort,
-                "turns": user_turns if user_turns > 0 else None,
+                "turns": turns,
+                "sent_back": sent_back,
+                "sent_back_source": sent_back_src,
                 "msg_count": len(srecs),
                 "length_bucket": _length_bucket(len(srecs)),
                 "units": round(total_w, 2),
@@ -539,23 +815,26 @@ def build_jobs(
                 "cache_write_tokens": sum(int(r.get("cache_create") or 0) for r in srecs),
                 "output_tokens": sum(int(r.get("output") or 0) for r in srecs),
                 "top_kind": top_kind,
-                "has_subagents": False,
+                "has_subagents": child_count > 0,
                 "first_ts": first_ts,
                 "last_ts": last_ts,
                 "start_time": _iso_utc(first_ts),
                 "end_time": _iso_utc(last_ts),
                 "active_seconds": active_s,
+                "active_time_source": active_src,
                 "date": dt.datetime.fromtimestamp(last_ts).strftime("%Y-%m-%d"),
-                "finished": finished,
-                "pr_count": pr_count,
-                "outcome": _derive_outcome(mark, pr_count or 0),
+                "finished": (now - last_ts) >= 30 * 60,
+                "tied_prs": tied_prs,
+                "pr_states": pr_states,
+                "pr_count": len(tied_prs),
+                "outcome": _derive_outcome_from_prs(mark, tied_prs),
                 "words": sess.get("words") or {},
                 "mark": mark,
                 "unit_label": "weighted M tok",
             }
         )
 
-    # Gemini / Antigravity sessions (leave missing fields empty: effort, project, turns, PR outcome).
+    # --- Gemini / Antigravity sessions (enriched from read-only T3 statev2.sqlite) ---
     if isinstance(gemini_data, dict):
         for sid, gs in (gemini_data.get("by_session") or {}).items():
             last_ts = float(gs.get("last_ts") or 0.0)
@@ -568,22 +847,60 @@ def build_jobs(
             out_tok = int(gs.get("output") or 0)
             if inp + cr + cc + out_tok == 0:
                 continue
+            t3_info = _find_t3_info(t3_by_native, sid)
+            t3_prs = t3_info.get("prs") if t3_info else []
+            child_count = int(t3_info.get("child_count") or 0) if t3_info else 0
+            pre_proj, proj_src = _resolve_project(
+                folder_counts=None,
+                tied_prs=t3_prs or [],
+                t3_project=t3_info.get("project") if t3_info else None,
+                cwd_project=None,
+                total_tool_calls=0,
+                orch_tool_calls=0,
+                child_count=child_count,
+                canonical=canonical,
+            )
+            tied_prs = _merge_tied_prs([], t3_prs, gh_pr_states, is_orchestration=(pre_proj == "Orchestration"))
+            title = (
+                (t3_info.get("title") if t3_info and t3_info.get("title") else None)
+                or f"antigravity-{sid.replace('-', '')[-8:]}"
+            )
+            effort = t3_info.get("effort") if t3_info else None
+            t3_active = t3_info.get("active_seconds") if t3_info else None
+            if t3_active is not None:
+                active_s = float(t3_active)
+                active_src = "t3_runs"
+            else:
+                active_s = _estimate_active_seconds(gs.get("timestamps") or [])
+                active_src = "gap_estimate" if active_s is not None else None
+            t3_runs = int(t3_info.get("total_runs") or 0) if t3_info else 0
+            turns = t3_runs if t3_runs > 0 else None
+            sent_back = max(0, t3_runs - 1) if t3_runs >= 1 else None
+            sent_back_src = "t3_runs" if t3_runs >= 1 else None
+
             date_tag = dt.datetime.fromtimestamp(first_ts).strftime("%Y%m%d")
             ag_short = sid.replace("-", "")[-8:]
             job_id = f"gemini-{ag_short}-{date_tag}"
             mark = marks.get(job_id)
             tot_tok = inp + cr + cc + out_tok
             cr_share = round((100.0 * cr / tot_tok) if tot_tok > 0 else 0.0, 1)
+            pr_states = _pr_state_counts(tied_prs)
+            ag_model = gs.get("model") or "unknown"
+            if ag_model == "unknown" and t3_info and t3_info.get("model"):
+                ag_model = t3_info["model"]
             jobs.append(
                 {
                     "job_id": job_id,
                     "provider": "antigravity",
                     "session_id": sid,
-                    "project": None,
-                    "title": f"antigravity-{sid[:8]}",
-                    "model": gs.get("model") or "unknown",
-                    "effort": None,
-                    "turns": None,
+                    "project": pre_proj,
+                    "project_source": proj_src,
+                    "title": title,
+                    "model": ag_model,
+                    "effort": effort,
+                    "turns": turns,
+                    "sent_back": sent_back,
+                    "sent_back_source": sent_back_src,
                     "msg_count": int(gs.get("calls") or 0),
                     "length_bucket": _length_bucket(int(gs.get("calls") or 0)),
                     "units": round((inp + 0.1 * cr + 1.5 * cc + 4.0 * out_tok) / 1e6, 2),
@@ -593,21 +910,41 @@ def build_jobs(
                     "cache_write_tokens": cc,
                     "output_tokens": out_tok,
                     "top_kind": "other",
-                    "has_subagents": False,
+                    "has_subagents": child_count > 0,
                     "first_ts": first_ts,
                     "last_ts": last_ts,
                     "start_time": _iso_utc(first_ts),
                     "end_time": _iso_utc(last_ts),
-                    "active_seconds": _estimate_active_seconds(gs.get("timestamps") or []),
+                    "active_seconds": active_s,
+                    "active_time_source": active_src,
                     "date": dt.datetime.fromtimestamp(last_ts).strftime("%Y-%m-%d"),
                     "finished": (now - last_ts) >= 30 * 60,
-                    "pr_count": None,
-                    "outcome": _derive_outcome(mark, 0),
+                    "tied_prs": tied_prs,
+                    "pr_states": pr_states,
+                    "pr_count": len(tied_prs),
+                    "outcome": _derive_outcome_from_prs(mark, tied_prs),
                     "words": {},
                     "mark": mark,
                     "unit_label": "weighted M tok",
                 }
             )
+
+    # Attach peer comparison when >= 8 jobs share the same (provider, project, model).
+    peer_groups: dict[tuple[str, str | None, str], list[float]] = collections.defaultdict(list)
+    for j in jobs:
+        if j.get("project") and j.get("units", 0) > 0:
+            peer_groups[(j["provider"], j["project"], j["model"])].append(j["units"])
+    for j in jobs:
+        vals = peer_groups.get((j["provider"], j.get("project"), j["model"]), [])
+        if len(vals) >= 8:
+            med = statistics.median(vals)
+            j["peer_median"] = round(med, 2)
+            j["peer_n"] = len(vals)
+            j["peer_ratio"] = round(j["units"] / med, 2) if med > 0 else None
+        else:
+            j["peer_median"] = None
+            j["peer_n"] = len(vals)
+            j["peer_ratio"] = None
 
     jobs.sort(key=lambda j: j["last_ts"], reverse=True)
     return jobs
@@ -657,30 +994,48 @@ def exportable_job_record(job: dict[str, Any]) -> dict[str, Any]:
         "model": job["model"],
         "effort": job.get("effort"),
         "project": job.get("project"),
+        "project_source": job.get("project_source"),
+        "title": job.get("title"),
         "start_time": job.get("start_time"),
         "end_time": job.get("end_time"),
         "active_seconds": job.get("active_seconds"),
+        "active_time_source": job.get("active_time_source"),
         "input_tokens": job.get("input_tokens"),
         "cache_read_tokens": job.get("cache_read_tokens"),
         "cache_write_tokens": job.get("cache_write_tokens"),
         "output_tokens": job.get("output_tokens"),
         "turns": job.get("turns"),
+        "sent_back": job.get("sent_back"),
+        "sent_back_source": job.get("sent_back_source"),
+        "pr_states": job.get("pr_states"),
         "outcome": job.get("outcome"),
     }
 
 
-def analyze_words(jobs: list[dict[str, Any]], provider: str = "claude") -> dict[str, Any]:
+def analyze_words(
+    jobs: list[dict[str, Any]],
+    provider: str = "claude",
+    exclude_names: set[str] | None = None,
+) -> dict[str, Any]:
     """Compare request words against similar jobs (same project, model, length bucket).
 
-    Only keeps words appearing in at least 8 comparable jobs. Never claims causation.
+    Leaves out project names, file names, numbers, and boilerplate brief words.
+    Only keeps words appearing in at least 8 comparable jobs with >= 20% difference.
+    Never claims causation.
     """
-    candidates = [j for j in jobs if j["provider"] == provider and j["units"] > 0 and j.get("words")]
+    candidates = [
+        j for j in jobs
+        if j["provider"] == provider
+        and j.get("project")
+        and j.get("project") not in ("Orchestration", "Unknown")
+        and j["units"] > 0
+        and j.get("words")
+    ]
     groups: dict[tuple[str, str, str], list[dict[str, Any]]] = collections.defaultdict(list)
     for j in candidates:
         key = (j["project"], j["model"], j["length_bucket"])
         groups[key].append(j)
 
-    # Only compare jobs that have at least one peer in the same (project, model, length_bucket).
     comparable: list[tuple[dict[str, Any], float]] = []
     for key, gjobs in groups.items():
         if len(gjobs) < 2:
@@ -705,10 +1060,22 @@ def analyze_words(jobs: list[dict[str, Any]], provider: str = "claude") -> dict[
             "lower": [],
         }
 
+    # Exclude known project names and their parts (e.g. sample-app -> sample, app).
+    banned: set[str] = set(BRIEF_BOILERPLATE_WORDS)
+    for raw_name in (exclude_names or set()):
+        low = str(raw_name).lower().strip()
+        if low:
+            banned.add(low)
+            for part in low.replace("_", "-").split("-"):
+                if len(part) >= 3:
+                    banned.add(part)
+
     word_ratios: dict[str, list[float]] = collections.defaultdict(list)
     word_indices: dict[str, set[int]] = collections.defaultdict(set)
     for idx, (j, ratio) in enumerate(comparable):
         for w in j["words"].keys():
+            if w in banned:
+                continue
             word_ratios[w].append(ratio)
             word_indices[w].add(idx)
 
@@ -717,7 +1084,9 @@ def analyze_words(jobs: list[dict[str, Any]], provider: str = "claude") -> dict[
     for w, ratios in word_ratios.items():
         if len(ratios) < MIN_JOBS_PER_WORD:
             continue
-        # Compare jobs WITH the word against peers WITHOUT the word (need >= 2 without).
+        # Drop words present in >= 65% of comparable jobs (likely fixed brief boilerplate).
+        if len(ratios) >= len(comparable) * 0.65:
+            continue
         with_set = word_indices[w]
         without_ratios = [r for i, r in enumerate(all_ratios) if i not in with_set]
         if len(without_ratios) < 2:
@@ -728,6 +1097,8 @@ def analyze_words(jobs: list[dict[str, Any]], provider: str = "claude") -> dict[
             continue
         med_ratio = med_with / med_without
         pct_diff = (med_ratio - 1.0) * 100.0
+        if abs(pct_diff) < MIN_WORD_DIFF_PCT:
+            continue
         entries.append(
             {
                 "word": w,
@@ -737,15 +1108,16 @@ def analyze_words(jobs: list[dict[str, Any]], provider: str = "claude") -> dict[
             }
         )
 
-    if not entries:
+    if len(entries) < 2:
         return {
             "enough_data": False,
             "comparable_jobs": len(comparable),
             "total_jobs": len(candidates),
             "min_jobs_rule": MIN_JOBS_PER_WORD,
             "reason": (
-                f"Found {len(comparable)} comparable jobs, but no single word appeared in "
-                f"{MIN_JOBS_PER_WORD} or more of them (excluding words in almost every job)."
+                f"After removing project names, file names, numbers, and boilerplate brief words "
+                f"across {len(comparable)} comparable jobs, results are too weak to show "
+                f"(fewer than 2 words in {MIN_JOBS_PER_WORD}+ jobs with >= {int(MIN_WORD_DIFF_PCT)}% difference)."
             ),
             "higher": [],
             "lower": [],
@@ -819,6 +1191,7 @@ def build_snapshot(
     marks: dict[str, Any],
     now: float,
     lookback_days: int,
+    t3_meta: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     period_start = now - lookback_days * 24 * HOUR
     now_info = analyze_now(claude_data, codex_data, gemini_data, now)
@@ -827,14 +1200,33 @@ def build_snapshot(
     claude_period_msgs = [m for m in (claude_data.get("msgs") or []) if m["ts"] >= period_start]
     codex_period_recs = [r for r in (codex_data.get("records") or []) if r["ts"] >= period_start]
 
-    claude_win_bd = _breakdown_claude(claude_win_msgs)
-    claude_period_bd = _breakdown_claude(claude_period_msgs)
-    codex_period_bd = _breakdown_codex(codex_period_recs)
+    jobs = build_jobs(claude_data, codex_data, gemini_data, t3_meta, period_start, now, merged_prs, marks)
+
+    # Apply resolved project names & titles back onto Claude/Codex message lists so
+    # "Where it went" uses the exact same real projects (never scratch ids!).
+    job_by_sess = {j["session_id"]: j for j in jobs}
+
+    def _relabel(items: list[dict[str, Any]]) -> list[dict[str, Any]]:
+        relabeled = []
+        for it in items:
+            j = job_by_sess.get(it.get("session_id"))
+            if j:
+                copy = dict(it)
+                copy["project"] = j.get("project") or "Unknown"
+                copy["title"] = j.get("title") or it.get("title") or "untitled"
+                relabeled.append(copy)
+            else:
+                relabeled.append(it)
+        return relabeled
+
+    claude_win_bd = _breakdown_claude(_relabel(claude_win_msgs))
+    claude_period_bd = _breakdown_claude(_relabel(claude_period_msgs))
+    codex_period_bd = _breakdown_codex(_relabel(codex_period_recs))
     gemini_period_bd = _breakdown_gemini(gemini_data)
 
-    jobs = build_jobs(claude_data, codex_data, gemini_data, period_start, now, merged_prs, marks)
     models_effort = analyze_models_effort(jobs)
-    words = analyze_words(jobs, provider="claude")
+    exclude_names = {str(j["project"]) for j in jobs if j.get("project")} | set((t3_meta or {}).get("project_names") or [])
+    words = analyze_words(jobs, provider="claude", exclude_names=exclude_names)
     outcomes = analyze_outcomes(claude_period_bd, codex_period_bd, merged_prs, marks)
 
     return {
@@ -860,5 +1252,6 @@ def build_snapshot(
             "codex_files_cached": codex_data.get("files_cached", 0),
             "gemini_rows_30d": gemini_data.get("rows_30d", 0),
             "gemini_dups_skipped": gemini_data.get("dups_skipped", 0),
+            "t3_db_available": bool((t3_meta or {}).get("available")),
         },
     }

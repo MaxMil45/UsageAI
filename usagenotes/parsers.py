@@ -14,7 +14,10 @@ from typing import Any
 from .cache import get_cached_entry, prune_cache, put_cached_entry
 from .classify import classify_turn
 from .privacy import (
+    extract_dir_segments_from_path,
+    extract_paths_from_text,
     extract_word_counts,
+    is_scratch_project,
     project_name_from_cwd,
     project_name_from_encoded_dir,
     sanitize_label,
@@ -30,6 +33,53 @@ KIND_TO_CODE = {
 }
 CODE_TO_KIND = {v: k for k, v in KIND_TO_CODE.items()}
 KEEP_DAYS_IN_CACHE = 95
+
+
+import re
+
+_GH_PR_URL_RE = re.compile(r"https?://github\.com/([A-Za-z0-9_.\-]+/[A-Za-z0-9_.\-]+)/pull/(\d+)", re.IGNORECASE)
+_ORCH_TOOL_RE = re.compile(
+    r"(?:delegate_task|invoke_subagent|^agent$|send_message|t3_thread_(?:send|read|launch|list|organize|handoff)|"
+    r"orchestrator_capabilities|task_status|task_cancel|manage_subagents)",
+    re.IGNORECASE,
+)
+
+
+def _is_orch_tool(name: str) -> bool:
+    base = (name or "").strip().split("__")[-1]
+    return bool(_ORCH_TOOL_RE.search(base))
+
+
+def _record_tool_folders(inp: Any, cmd_preview: str, folder_counts: collections.Counter[str]) -> None:
+    candidates: list[str] = []
+    if isinstance(inp, dict):
+        for key in ("file_path", "path", "Path", "notebook_path", "cwd", "directory", "target_file"):
+            val = inp.get(key)
+            if isinstance(val, str):
+                candidates.append(val)
+    if cmd_preview:
+        candidates.extend(extract_paths_from_text(cmd_preview))
+    for raw_p in candidates:
+        seen_in_path: set[str] = set()
+        for seg in extract_dir_segments_from_path(raw_p):
+            low = seg.lower()
+            if low not in seen_in_path:
+                seen_in_path.add(low)
+                folder_counts[seg] += 1
+
+
+def _extract_tool_result_text(content: Any) -> str:
+    if isinstance(content, str):
+        return content
+    if isinstance(content, list):
+        parts = []
+        for item in content:
+            if isinstance(item, dict) and item.get("type") == "text" and isinstance(item.get("text"), str):
+                parts.append(item["text"])
+            elif isinstance(item, str):
+                parts.append(item)
+        return "\n".join(parts)
+    return ""
 
 
 def _parse_iso_ts(raw: Any) -> float | None:
@@ -134,14 +184,18 @@ def parse_claude_file(file_path: Path, claude_projects_dir: Path, cutoff_ts: flo
     agent_name: str | None = None
     slug: str | None = None
     pr_repos: set[str] = set()
+    pr_links: dict[str, dict[str, Any]] = {}
+    gh_create_tool_ids: set[str] = set()
+    folder_counts: collections.Counter[str] = collections.Counter()
+    total_tool_calls = 0
+    orch_tool_calls = 0
     hits: set[int] = set()
     word_counts: collections.Counter[str] = collections.Counter()
     user_turns = 0
 
-    # Keep first usage record per message id (matches usage.py), while collecting
-    # tool calls from all chunks sharing that message id for kind classification.
     msgs: dict[str, list[Any]] = {}
     msg_tools: dict[str, list[tuple[str, str]]] = {}
+    seen_tool_ids: set[str] = set()
 
     with open(file_path, "r", encoding="utf-8", errors="ignore") as fh:
         for line in fh:
@@ -152,8 +206,9 @@ def parse_claude_file(file_path: Path, claude_projects_dir: Path, cutoff_ts: flo
             has_title = '"custom-title"' in line or '"agent-name"' in line
             has_pr = '"pr-link"' in line
             has_user = '"type":"user"' in line or '"type": "user"' in line
+            has_tool_res = bool(gh_create_tool_ids) and ('"tool_result"' in line)
             need_cwd = (not cwd_seen) and ('"cwd"' in line)
-            if not (has_usage or has_rl or has_title or has_pr or has_user or need_cwd):
+            if not (has_usage or has_rl or has_title or has_pr or has_user or has_tool_res or need_cwd):
                 continue
             try:
                 obj = json.loads(line)
@@ -166,7 +221,7 @@ def parse_claude_file(file_path: Path, claude_projects_dir: Path, cutoff_ts: flo
                 proj_from_cwd = project_name_from_cwd(obj.get("cwd"))
                 if proj_from_cwd != "unknown":
                     project = proj_from_cwd
-                    cwd_seen = True
+                cwd_seen = True
 
             if slug is None and obj.get("slug"):
                 slug = sanitize_label(obj.get("slug"), fallback="", max_len=60) or None
@@ -178,21 +233,54 @@ def parse_claude_file(file_path: Path, claude_projects_dir: Path, cutoff_ts: flo
                 agent_name = sanitize_label(obj.get("agentName"), fallback="", max_len=72) or agent_name
             elif etype == "pr-link":
                 repo = obj.get("prRepository")
+                num = obj.get("prNumber")
                 if isinstance(repo, str) and "/" in repo:
-                    pr_repos.add(repo.strip())
+                    repo_s = repo.strip()
+                    pr_repos.add(repo_s)
+                    if num is not None:
+                        try:
+                            num_i = int(num)
+                            url = str(obj.get("prUrl") or f"https://github.com/{repo_s}/pull/{num_i}")
+                            pr_links[f"{repo_s.lower()}#{num_i}"] = {
+                                "repo": repo_s,
+                                "number": num_i,
+                                "url": url,
+                                "state": "unknown",
+                                "source": "pr-link",
+                            }
+                        except (TypeError, ValueError):
+                            pass
 
             if has_rl:
                 _find_rate_limit_hits(obj, hits)
 
-            if etype == "user" and not is_subagent:
-                # Ignore tool results, meta injections, and auto-compaction summaries.
+            if etype == "user":
+                msg_u = obj.get("message")
+                if gh_create_tool_ids and isinstance(msg_u, dict) and isinstance(msg_u.get("content"), list):
+                    for blk in msg_u["content"]:
+                        if isinstance(blk, dict) and blk.get("type") == "tool_result":
+                            tid = blk.get("tool_use_id")
+                            if tid in gh_create_tool_ids:
+                                rtext = _extract_tool_result_text(blk.get("content"))
+                                for m_pr in _GH_PR_URL_RE.finditer(rtext):
+                                    repo_s = m_pr.group(1)
+                                    num_i = int(m_pr.group(2))
+                                    pr_repos.add(repo_s)
+                                    pr_links[f"{repo_s.lower()}#{num_i}"] = {
+                                        "repo": repo_s,
+                                        "number": num_i,
+                                        "url": m_pr.group(0),
+                                        "state": "unknown",
+                                        "source": "gh_pr_create",
+                                    }
                 if (
-                    not obj.get("isMeta")
+                    not is_subagent
+                    and not obj.get("isMeta")
                     and not obj.get("isCompactSummary")
                     and not obj.get("toolUseResult")
                     and not obj.get("sourceToolUseID")
                 ):
-                    text = _extract_claude_user_text(obj.get("message"))
+                    text = _extract_claude_user_text(msg_u)
                     wc = extract_word_counts(text)
                     if wc:
                         word_counts.update(wc)
@@ -206,14 +294,25 @@ def parse_claude_file(file_path: Path, claude_projects_dir: Path, cutoff_ts: flo
                 usage = msg.get("usage")
                 if not mid or not isinstance(usage, dict):
                     continue
-                # Collect tool uses from every chunk of this message id.
                 content = msg.get("content")
                 if isinstance(content, list):
                     tlist = msg_tools.setdefault(mid, [])
                     for blk in content:
                         if isinstance(blk, dict) and blk.get("type") == "tool_use":
                             tname = str(blk.get("name") or "")
-                            tlist.append((tname, _tool_cmd_preview(blk.get("input"))))
+                            tinp = blk.get("input")
+                            cmd_p = _tool_cmd_preview(tinp)
+                            tlist.append((tname, cmd_p))
+                            tid = blk.get("id")
+                            tool_sig = tid if tid else f"{mid}:{tname}:{len(tlist)}"
+                            if tool_sig not in seen_tool_ids:
+                                seen_tool_ids.add(tool_sig)
+                                total_tool_calls += 1
+                                if _is_orch_tool(tname):
+                                    orch_tool_calls += 1
+                                _record_tool_folders(tinp, cmd_p, folder_counts)
+                                if tid and "gh pr create" in cmd_p.lower():
+                                    gh_create_tool_ids.add(tid)
                 if mid in msgs:
                     continue
                 ts = _parse_iso_ts(obj.get("timestamp"))
@@ -255,11 +354,6 @@ def parse_claude_file(file_path: Path, claude_projects_dir: Path, cutoff_ts: flo
         if tools:
             rec[9] = KIND_TO_CODE.get(classify_turn(tools), "o")
 
-    # Prefer repo basename from pr-link if cwd looked like a generic temp/branch folder.
-    if pr_repos and project.lower() in {"unknown", "workspace", "scratch", "repo"}:
-        first_repo = sorted(pr_repos)[0]
-        project = sanitize_label(first_repo.split("/")[-1], fallback=project, max_len=40)
-
     resolved_title = title or agent_name or slug or parent_session[:8]
     return {
         "provider": "claude",
@@ -268,6 +362,10 @@ def parse_claude_file(file_path: Path, claude_projects_dir: Path, cutoff_ts: flo
         "project": project,
         "title": resolved_title,
         "pr_repos": sorted(pr_repos),
+        "pr_links": list(pr_links.values()),
+        "folder_counts": dict(folder_counts.most_common(20)),
+        "total_tool_calls": total_tool_calls,
+        "orch_tool_calls": orch_tool_calls,
         "hits": sorted(hits),
         "user_turns": user_turns,
         "words": dict(word_counts),
@@ -348,6 +446,10 @@ def load_claude_data(
                 "user_turns": 0,
                 "words": collections.Counter(),
                 "pr_repos": set(),
+                "pr_links": {},
+                "folder_counts": collections.Counter(),
+                "total_tool_calls": 0,
+                "orch_tool_calls": 0,
                 "has_subagents": False,
             },
         )
@@ -362,9 +464,18 @@ def load_claude_data(
         else:
             sess["has_subagents"] = True
 
+        for f_name, f_cnt in (entry.get("folder_counts") or {}).items():
+            sess["folder_counts"][f_name] += int(f_cnt)
+        sess["total_tool_calls"] += int(entry.get("total_tool_calls") or 0)
+        sess["orch_tool_calls"] += int(entry.get("orch_tool_calls") or 0)
+
         for repo in entry.get("pr_repos") or []:
             pr_repos.add(repo)
             sess["pr_repos"].add(repo)
+        for prl in entry.get("pr_links") or []:
+            if isinstance(prl, dict) and prl.get("repo") and prl.get("number") is not None:
+                key = f"{str(prl['repo']).lower()}#{int(prl['number'])}"
+                sess["pr_links"].setdefault(key, prl)
 
         for h in entry.get("hits") or []:
             all_hits.add(int(h))
@@ -410,6 +521,8 @@ def load_claude_data(
     for sess in sessions.values():
         sess["words"] = dict(sess["words"])
         sess["pr_repos"] = sorted(sess["pr_repos"])
+        sess["pr_links"] = list(sess["pr_links"].values())
+        sess["folder_counts"] = dict(sess["folder_counts"].most_common(20))
 
     return {
         "msgs": all_msgs,
@@ -443,6 +556,11 @@ def parse_codex_file(file_path: Path, cutoff_ts: float) -> dict[str, Any]:
     current_model = "unknown"
     current_effort: str | None = None
     pending_tools: list[tuple[str, str]] = []
+    folder_counts: collections.Counter[str] = collections.Counter()
+    pr_links: dict[str, dict[str, Any]] = {}
+    gh_create_call_ids: set[str] = set()
+    total_tool_calls = 0
+    orch_tool_calls = 0
     latest_rl: dict[str, Any] | None = None
     latest_rl_ts: float = 0.0
     prev_total: tuple[int, int, int, int] | None = None
@@ -488,8 +606,30 @@ def parse_codex_file(file_path: Path, cutoff_ts: float) -> dict[str, Any]:
                 if ptype in ("custom_tool_call", "function_call"):
                     tname = str(payload.get("name") or "")
                     raw_in = payload.get("input") or payload.get("arguments") or ""
-                    preview = raw_in[:240] if isinstance(raw_in, str) else ""
-                    pending_tools.append((tname, preview))
+                    preview = raw_in[:600] if isinstance(raw_in, str) else ""
+                    pending_tools.append((tname, preview[:240]))
+                    total_tool_calls += 1
+                    if _is_orch_tool(tname):
+                        orch_tool_calls += 1
+                    _record_tool_folders(None, preview, folder_counts)
+                    cid = payload.get("call_id")
+                    if cid and "gh pr create" in preview.lower():
+                        gh_create_call_ids.add(str(cid))
+                elif ptype in ("custom_tool_call_output", "function_call_output"):
+                    cid = str(payload.get("call_id") or "")
+                    if cid and cid in gh_create_call_ids:
+                        out_raw = payload.get("output")
+                        out_txt = out_raw if isinstance(out_raw, str) else json.dumps(out_raw)
+                        for m_pr in _GH_PR_URL_RE.finditer(out_txt):
+                            repo_s = m_pr.group(1)
+                            num_i = int(m_pr.group(2))
+                            pr_links[f"{repo_s.lower()}#{num_i}"] = {
+                                "repo": repo_s,
+                                "number": num_i,
+                                "url": m_pr.group(0),
+                                "state": "unknown",
+                                "source": "gh_pr_create",
+                            }
                 elif ptype == "message" and payload.get("role") == "user":
                     text = _extract_codex_user_text(payload)
                     wc = extract_word_counts(text)
@@ -559,6 +699,10 @@ def parse_codex_file(file_path: Path, cutoff_ts: float) -> dict[str, Any]:
         "session_id": session_id,
         "project": project,
         "title": sanitize_label(title, fallback=session_id[:8], max_len=64),
+        "pr_links": list(pr_links.values()),
+        "folder_counts": dict(folder_counts.most_common(20)),
+        "total_tool_calls": total_tool_calls,
+        "orch_tool_calls": orch_tool_calls,
         "rate_limits": latest_rl,
         "user_turns": user_turns,
         "words": dict(word_counts),
@@ -646,11 +790,23 @@ def load_codex_data(
                 "title": entry.get("title") or sid[:8],
                 "user_turns": 0,
                 "words": collections.Counter(),
+                "pr_links": {},
+                "folder_counts": collections.Counter(),
+                "total_tool_calls": 0,
+                "orch_tool_calls": 0,
             },
         )
         sess["user_turns"] += int(entry.get("user_turns") or 0)
         for w, cnt in (entry.get("words") or {}).items():
             sess["words"][w] += int(cnt)
+        for f_name, f_cnt in (entry.get("folder_counts") or {}).items():
+            sess["folder_counts"][f_name] += int(f_cnt)
+        sess["total_tool_calls"] += int(entry.get("total_tool_calls") or 0)
+        sess["orch_tool_calls"] += int(entry.get("orch_tool_calls") or 0)
+        for prl in entry.get("pr_links") or []:
+            if isinstance(prl, dict) and prl.get("repo") and prl.get("number") is not None:
+                key = f"{str(prl['repo']).lower()}#{int(prl['number'])}"
+                sess["pr_links"].setdefault(key, prl)
 
         for rec in entry.get("records") or []:
             if not isinstance(rec, list) or len(rec) < 8:
@@ -674,6 +830,8 @@ def load_codex_data(
 
     for sess in sessions.values():
         sess["words"] = dict(sess["words"])
+        sess["pr_links"] = list(sess["pr_links"].values())
+        sess["folder_counts"] = dict(sess["folder_counts"].most_common(20))
 
     records.sort(key=lambda r: r["ts"])
     return {
@@ -763,11 +921,12 @@ def load_antigravity_data(t3_dir: Path, now: float, lookback_days: int = 30) -> 
                         if isinstance(m_idx, int) and 0 <= m_idx < len(strings)
                         else "unknown"
                     )
-                    sess = (
-                        str(strings[s_idx])[:8]
+                    sess_full = (
+                        str(strings[s_idx])
                         if isinstance(s_idx, int) and 0 <= s_idx < len(strings)
                         else "unknown"
                     )
+                    sess = sess_full
                     inp = int(row[3] or 0)
                     cr = int(row[4] or 0)
                     cc = int(row[5] or 0)
@@ -817,7 +976,8 @@ def load_antigravity_data(t3_dir: Path, now: float, lookback_days: int = 30) -> 
                             "timestamps": [],
                         },
                     )
-                    sb["models"][model] += 1
+                    if model and model != "unknown":
+                        sb["models"][model] += 1
                     sb["input"] += inp
                     sb["cache_read"] += cr
                     sb["cache_create"] += cc

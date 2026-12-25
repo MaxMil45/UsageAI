@@ -1,4 +1,7 @@
-"""Dated plain-English job notes that never overwrite entries edited by the user."""
+"""Dated plain-English job notes that never overwrite entries edited by the user.
+
+Only writes a lesson when the numbers back something specific; skips filler.
+"""
 
 from __future__ import annotations
 
@@ -22,32 +25,70 @@ def _sha256(text: str) -> str:
 
 def _probable_reason(job: dict[str, Any]) -> str:
     cr = job.get("cache_read_share", 0.0)
-    turns = job.get("msg_count", 0)
+    steps = job.get("msg_count", 0)
     if job.get("provider") == "antigravity":
-        return f"Antigravity/Gemini cache session ({turns} recorded calls; no tool breakdown)"
+        return f"Antigravity/Gemini cache session ({steps} recorded calls; no tool breakdown)"
     if cr >= 50:
-        return f"mostly re-reading long chat history ({cr:.0f}% cache reads over {turns} model steps)"
+        return f"{cr:.0f}% of the cost was old chat read again across {steps} model steps"
     if job.get("top_kind") == "building":
-        return f"active editing/building across {turns} model steps"
+        return f"active editing/building across {steps} model steps"
     if job.get("top_kind") == "testing":
-        return f"running tests or checks across {turns} model steps"
+        return f"running tests or checks across {steps} model steps"
     if job.get("top_kind") == "reading":
-        return f"reading and searching files across {turns} model steps"
+        return f"reading and searching files across {steps} model steps"
     if job.get("has_subagents"):
-        return f"delegated subagent work ({turns} total steps)"
-    return f"general {job.get('top_kind', 'other')} work ({turns} model steps)"
+        return f"delegated subagent work ({steps} total steps)"
+    return f"general {job.get('top_kind', 'other')} work ({steps} model steps)"
 
 
-def _lesson(job: dict[str, Any]) -> str:
-    cr = job.get("cache_read_share", 0.0)
-    pr_count = job.get("pr_count") or 0
-    if cr >= 60 and job.get("msg_count", 0) >= 30:
-        return "Long thread — start fresh or compact earlier to cut re-read cost."
-    if job.get("units", 0) >= 3.0 and pr_count == 0:
-        return "Heavy job with no linked merged PR in this period — check whether splitting or pausing earlier helps."
-    if pr_count > 0:
-        return "Merged PR(s) landed in this project; mark useful/not-useful if it saved real time."
-    return "Normal size — keep threads scoped to one task."
+def _peer_comparison_line(job: dict[str, Any]) -> str | None:
+    n = int(job.get("peer_n") or 0)
+    med = job.get("peer_median")
+    ratio = job.get("peer_ratio")
+    proj = job.get("project")
+    if not proj or n < 8 or med is None or ratio is None:
+        return None
+    if ratio >= 1.15:
+        word = f"{ratio:.1f}x the usual"
+    elif ratio <= 0.85:
+        word = f"{ratio:.1f}x the usual (lighter than average)"
+    else:
+        word = "about the same as the usual"
+    return f"{word} {proj} / {job['model']} job (median {med:.2f} {job['unit_label']}, {n} jobs)."
+
+
+def _specific_lesson(job: dict[str, Any]) -> str | None:
+    """Return a lesson ONLY when backed by a specific number; otherwise None."""
+    cr = float(job.get("cache_read_share") or 0.0)
+    steps = int(job.get("msg_count") or 0)
+    sent_back = job.get("sent_back")
+    ratio = job.get("peer_ratio")
+    peer_n = int(job.get("peer_n") or 0)
+    med = job.get("peer_median")
+    tied_prs = job.get("tied_prs") or []
+
+    if cr >= 50 and steps >= 15:
+        return f"{cr:.0f}% of the cost was old chat read again over {steps} steps — compact or start fresh earlier."
+    if peer_n >= 8 and ratio is not None and ratio >= 1.6 and med is not None:
+        return f"Cost was {ratio:.1f}x the usual {job['project']} / {job['model']} job (median {med:.2f}, {peer_n} jobs)."
+    if sent_back is not None and sent_back >= 3:
+        return f"Needed {sent_back} follow-up runs after the first result."
+    if job.get("units", 0) >= 3.0 and not tied_prs and job.get("project") != "Orchestration":
+        return f"Used {job['units']:.2f} {job['unit_label']} with no PR tied to this job."
+    return None
+
+
+def _format_outcome(job: dict[str, Any]) -> str:
+    tied = job.get("tied_prs") or []
+    if not tied:
+        return "No PR tied to this job."
+    ps = job.get("pr_states") or {}
+    parts = []
+    for k in ("merged", "open", "closed", "unknown"):
+        if ps.get(k, 0) > 0:
+            parts.append(f"{ps[k]} {k}")
+    refs = ", ".join(f"{p['repo']}#{p['number']}" for p in tied[:5])
+    return f"Tied PR(s): {', '.join(parts)} ({refs})."
 
 
 def _format_entry_body(job: dict[str, Any]) -> str:
@@ -57,16 +98,10 @@ def _format_entry_body(job: dict[str, Any]) -> str:
         "antigravity": "Gemini/Antigravity",
     }.get(job["provider"], job["provider"])
     title = job["title"]
-    proj = job.get("project") or "(no project in log)"
+    proj = job.get("project") or "Unknown"
     cost = f"{job['units']:.2f} {job['unit_label']}"
     if job["provider"] == "claude":
         cost += " (estimate)"
-    if job.get("pr_count") is None:
-        came_out = "Outcome unknown (no project or PR link in this log)."
-    elif job.get("pr_count", 0) > 0:
-        came_out = f"{job['pr_count']} merged PR(s) in {proj} on/after this start date (not proof of value)."
-    else:
-        came_out = "No merged PR recorded in this project on/after this start date."
     mark = job.get("mark")
     if isinstance(mark, dict) and mark.get("verdict"):
         verdict = mark["verdict"]
@@ -74,20 +109,32 @@ def _format_entry_body(job: dict[str, Any]) -> str:
         mark_line = f"{verdict}" + (f" — {note}" if note else "")
     else:
         mark_line = f"not marked yet (`python -m usagenotes mark {job['job_id']} useful|not-useful`)"
-    return "\n".join(
-        [
-            f"### {job['date']} — {proj}: {title} (`{job['job_id']}`)",
-            f"- **Tool / model:** {provider_label} / {job['model']}",
-            f"- **Cost:** {cost}",
-            f"- **Probable reason:** {_probable_reason(job)}.",
-            f"- **What came out:** {came_out}",
-            f"- **Your verdict:** {mark_line}",
-            f"- **Lesson:** {_lesson(job)}",
-        ]
-    )
+
+    lines = [
+        f"### {job['date']} — {proj}: {title} (`{job['job_id']}`)",
+        f"- **Tool / model:** {provider_label} / {job['model']}",
+        f"- **Cost:** {cost}",
+        f"- **Probable reason:** {_probable_reason(job)}.",
+        f"- **What came out:** {_format_outcome(job)}",
+    ]
+    peer_line = _peer_comparison_line(job)
+    if peer_line:
+        lines.append(f"- **Compared with peers:** {peer_line}")
+    if job.get("sent_back") is not None and job["sent_back"] > 0:
+        lines.append(f"- **Sent back:** {job['sent_back']} follow-up(s).")
+    lines.append(f"- **Your verdict:** {mark_line}")
+    lesson = _specific_lesson(job)
+    if lesson:
+        lines.append(f"- **Lesson:** {lesson}")
+    return "\n".join(lines)
 
 
-def update_notes(data_dir: Path, jobs: list[dict[str, Any]], max_new: int = 40) -> dict[str, int]:
+def update_notes(
+    data_dir: Path,
+    jobs: list[dict[str, Any]],
+    max_new: int = 40,
+    gh_status: str = "ok",
+) -> dict[str, int]:
     """Update `data/notes.md` with finished jobs without overwriting edited entries."""
     notes_path = data_dir / "notes.md"
     state_path = data_dir / "notes_state.json"
@@ -137,11 +184,10 @@ def update_notes(data_dir: Path, jobs: list[dict[str, Any]], max_new: int = 40) 
             current_hash = _sha256(current_body)
             recorded_hash = state.get(jid)
             if recorded_hash is None or current_hash != recorded_hash:
-                # User edited (or wrote manually) — never overwrite!
                 kept_edited += 1
                 continue
-            # If PR lookup was skipped this run, don't erase a prior PR count line.
-            if job.get("pr_count") is None and "merged PR(s)" in current_body:
+            # Never erase known PR outcomes when GitHub wasn't available.
+            if gh_status in ("disabled", "unavailable") and "Tied PR(s):" in current_body and "No PR tied" in new_body:
                 continue
             if current_hash != new_hash:
                 replacements.append((start, end, new_body))
@@ -160,7 +206,6 @@ def update_notes(data_dir: Path, jobs: list[dict[str, Any]], max_new: int = 40) 
             added += 1
 
     if replacements or appends:
-        # Apply in-place replacements from end to start so offsets stay valid.
         new_content = content
         for start, end, body in sorted(replacements, key=lambda item: item[0], reverse=True):
             new_content = new_content[:start] + body + new_content[end:]
