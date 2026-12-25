@@ -1,4 +1,4 @@
-"""Real allowance readings (entered by hand or a logged refusal) and what was used since.
+"""Real allowance readings (saved by T3 Code, entered by hand or a logged refusal) and what was used since.
 
 A limit hit is a reading with 0% of the session left. Provider logs are read only;
 readings are stored in `data/readings.jsonl`.
@@ -31,6 +31,14 @@ _LIMIT_WORDS = re.compile(
 )
 _RESET_IN = re.compile(rf"(?:resets?(?: after| in)|try again in)\s+({_DURATION})", re.IGNORECASE)
 _RESET_EPOCH = re.compile(r"usage limit reached\|(\d{10})", re.IGNORECASE)
+
+# Provider -> (T3 Code cache file, its session window, its week window)
+_T3_CACHES = {
+    "claude": ("claudeAgent.json", "five_hour", "seven_day"),
+    "codex": ("codex.json", "primary", "secondary"),
+    "gemini": ("antigravity.json", "gemini-5h", "gemini-weekly"),
+}
+_EXACT = ("manual", "t3")  # sources that state a real percentage
 
 Steps = list[tuple[float, float]]  # (time, weighted token units)
 
@@ -126,13 +134,13 @@ def units_per_pct(readings: list[dict[str, Any]]) -> list[float]:
         and 100.0 - r["session_left"] >= MIN_CALIBRATION_PCT
     ]
     ratio = lambda r: float(r["units"]) / (100.0 - r["session_left"])
-    by_hand = [ratio(r) for r in usable if r.get("source") == "manual"]
-    if by_hand:
+    stated = [ratio(r) for r in usable if r.get("source") in _EXACT]
+    if stated:
         # A logged refusal can be a brief throttle with little use behind it: drop the far-off ones.
-        middle = statistics.median(by_hand)
+        middle = statistics.median(stated)
         usable = [
             r for r in usable
-            if r.get("source") == "manual" or middle / AGREE <= ratio(r) <= middle * AGREE
+            if r.get("source") in _EXACT or middle / AGREE <= ratio(r) <= middle * AGREE
         ]
     return [ratio(r) for r in usable][-10:]
 
@@ -156,6 +164,52 @@ def load_readings(data_dir: Path) -> list[dict[str, Any]]:
     return out
 
 
+def _stamp(raw: Any) -> float | None:
+    try:
+        return dt.datetime.fromisoformat(str(raw).replace("Z", "+00:00")).timestamp()
+    except ValueError:
+        return None
+
+
+def read_t3_reading(t3_dir: Path, provider: str, now: float) -> dict[str, Any] | None:
+    """The percentages T3 Code last saved for a provider, or None (read-only).
+
+    Only the figures, reset times and check time are taken from the file.
+    """
+    name, session_id, week_id = _T3_CACHES[provider]
+    try:
+        limits = json.loads((t3_dir.parent / "caches" / name).read_text(encoding="utf-8"))["usageLimits"]
+        at = _stamp(limits["checkedAt"])
+        windows = {w["id"]: w for w in limits["windows"]}
+    except (OSError, ValueError, KeyError, TypeError):
+        return None
+    if at is None or at > now + 60:
+        return None
+    reading: dict[str, Any] = {"provider": provider, "at": min(at, now), "source": "t3"}
+    for key, window_id in (("session", session_id), ("week", week_id)):
+        window = windows.get(window_id) or {}
+        used = window.get("usedPercent")
+        if isinstance(used, bool) or not isinstance(used, (int, float)) or not 0 <= used <= 1000:
+            continue
+        reset = _stamp(window.get("resetsAt"))
+        if reset is not None and reset <= at:
+            continue  # the figure belongs to a window that had already ended
+        reading[f"{key}_left"] = round(max(0.0, 100.0 - used), 1)
+        if reset is not None:
+            reading[f"{key}_resets_at"] = int(reset)
+    return reading if "session_left" in reading or "week_left" in reading else None
+
+
+def _replaced_by(old: dict[str, Any], new: dict[str, Any]) -> bool:
+    """Keep one T3 Code reading per session, so frequent runs do not crowd out older sessions."""
+    if old.get("source") != "t3" or old["provider"] != new["provider"] or old["at"] > new["at"]:
+        return False
+    if old["at"] == new["at"] or old.get("session_left") == 100:
+        return True
+    a, b = old.get("session_resets_at"), new.get("session_resets_at")
+    return a is not None and b is not None and abs(a - b) < SAME_HIT
+
+
 def limit_hit(provider: str, at: float, resets_at: float | None, source: str) -> dict[str, Any]:
     return {"provider": provider, "at": at, "source": source, "session_left": 0.0, "session_resets_at": resets_at}
 
@@ -165,10 +219,15 @@ def record_readings(
 ) -> list[dict[str, Any]]:
     """Store new readings and the units used in each one's session up to that moment.
 
-    Logged hits already stored are skipped. Returns this provider's readings.
+    Logged hits already stored are skipped, and a T3 Code reading replaces the last one of
+    the same session. Returns this provider's readings.
     """
     readings = load_readings(data_dir)
     for item in new:
+        if item["source"] == "t3":
+            readings = [r for r in readings if not _replaced_by(r, item)]
+            readings.append(dict(item))
+            continue
         key = item.get("session_resets_at") or item["at"]
         if item["source"] != "manual" and any(
             r["provider"] == provider
@@ -198,6 +257,12 @@ def record_readings(
             "".join(json.dumps(r) + "\n" for r in readings), encoding="utf-8"
         )
     return [r for r in readings if r["provider"] == provider]
+
+
+def sync_t3(data_dir: Path, t3_dir: Path, provider: str, steps: Steps, now: float) -> list[dict[str, Any]]:
+    """Store what T3 Code last saw, if anything. Returns this provider's readings."""
+    found = read_t3_reading(t3_dir, provider, now)
+    return record_readings(data_dir, provider, [found] if found else [], steps)
 
 
 def sync_gemini(data_dir: Path, gemini_dir: Path, gemini_data: dict[str, Any], now: float) -> list[dict[str, Any]]:

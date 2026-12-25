@@ -32,11 +32,13 @@ It never opens sign-in files, tokens, `.env`, credential stores, or `server-owne
 ## What is an estimate
 - **Claude 5-hour percentage:** Without a reading this is a rough range from token weights against your earlier limit hits, and it can be far off. It leaves out claude.ai web and desktop chats.
 - **Job costs:** Calibrated from your readings; with few readings the ranges are wide or uncertain, Gemini's most of all.
-- **Gemini/Antigravity:** The percentage is not saved in the files this tool reads, but T3 Code's usage page shows it. Without a reading or a logged limit hit, only token counts (and T3 Code's cached API-equivalent cost estimate) are shown.
+- **Gemini/Antigravity:** Its own logs hold no percentage. Without a reading or a logged limit hit, only token counts (and T3 Code's cached API-equivalent cost estimate) are shown.
 
 ## Real readings
 
-Enter what a provider's usage display shows (every option is optional, but give at least one percentage; a limit hit is `--session-left 0`):
+With T3 Code installed, each run picks up the session and week percentages T3 Code last saved for Claude, ChatGPT/Codex and Gemini (`~/.t3/caches`). Only the percentages, reset times and check time are read, and nothing is asked over the network. The summary shows how old the reading is, and one per session is kept.
+
+Without T3 Code, or for a fresher figure, enter what a provider's usage display shows (every option is optional, but give at least one percentage; a limit hit is `--session-left 0`):
 
 ```bash
 python -m usagenotes reading gemini --session-left 40 --session-resets-in 3h --week-left 50 --week-resets-in 2d
