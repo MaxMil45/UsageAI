@@ -356,6 +356,34 @@ def render_html(snapshot: dict[str, Any], notes_stats: dict[str, int] | None = N
         f"<tbody>{job_rows}</tbody></table></div>"
     )
 
+    # --- Section: Reviews ---
+    rv = snapshot.get("reviews") or {"jobs": 0}
+    reviews_html = ""
+    if rv["jobs"]:
+        ask_html = "".join(f"<li>{_esc(a['ask'])} <span class='sub'>({_esc(a['kind'])}: {a['jobs']} changes)</span></li>" for a in rv["ask"])
+        model_rows = "".join(
+            f"<tr><td>{_esc(m['model'])}</td><td class='num'>{m['jobs']}</td><td class='num'>{m['clean']}</td>"
+            f"<td class='num'>{m['late']}</td><td class='num'>{m['undone']}</td><td class='num'>{m['seen']}</td></tr>"
+            for m in rv["models"]
+        )
+        kind_rows = "".join(
+            f"<tr><td>{_esc(k['kind'])}</td><td class='num'>{k['jobs']}</td><td>{_esc(k['example'])}</td></tr>" for k in rv["kinds"]
+        )
+        reviews_html = (
+            "<section id='reviews'><h2>What went wrong, and what to ask for next</h2>"
+            + (f"<ul class='compact'>{ask_html}</ul>" if ask_html else "<p class='sub'>No kind of fault has come up in two changes yet.</p>")
+            + (f"<p>Merged but not yet seen working: {_esc(', '.join(rv['not_seen']))}</p>" if rv["not_seen"] else "")
+            + "<p class='sub'>Models got different jobs, so this is not a fair comparison.</p>"
+            "<div class='table-wrap'><table><thead><tr><th>Model</th><th class='num'>Changes</th><th class='num'>No fault</th>"
+            "<th class='num'>Fault found after merging</th><th class='num'>Undone</th><th class='num'>Seen working</th></tr></thead>"
+            f"<tbody>{model_rows}</tbody></table></div>"
+            + (
+                "<div class='table-wrap'><table><thead><tr><th>Kind of fault</th><th class='num'>Changes</th><th>Latest example</th></tr></thead>"
+                f"<tbody>{kind_rows}</tbody></table></div>" if kind_rows else ""
+            )
+            + "</section>"
+        )
+
     # --- Section: Words ---
     wd = snapshot["words"]
     if wd["enough_data"]:
@@ -592,6 +620,8 @@ def render_html(snapshot: dict[str, Any], notes_stats: dict[str, int] | None = N
   <h2>Cost per finished job</h2>
   {costs_html}
 </section>
+
+{reviews_html}
 
 <section id="where">
   <h2>Where it went</h2>
