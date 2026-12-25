@@ -1,0 +1,12 @@
+{
+  "id": "lru-cache",
+  "title": "Add a least-recently-used cache",
+  "category": "small_feature",
+  "difficulty": "medium",
+  "expected_minutes": "2-5",
+  "allowed_files": [
+    "lru.py"
+  ],
+  "protected_files": [],
+  "brief": "Implement LRUCache(capacity) in lru.py with get(key) and put(key, value). get returns None for a missing key. Both a successful get and a put (also of an existing key) count as a use. When a new key would exceed capacity, drop the least recently used one. capacity < 1 raises ValueError."
+}

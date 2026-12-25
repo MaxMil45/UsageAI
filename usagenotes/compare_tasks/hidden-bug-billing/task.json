@@ -3,8 +3,14 @@
   "title": "Fix hidden invoice proration bugs",
   "category": "bug_hidden_cause",
   "difficulty": "medium",
-  "expected_minutes": "8-12",
-  "allowed_files": ["ledger.py", "periods.py", "rounding.py"],
-  "protected_files": ["test_smoke.py"],
-  "brief": "Customers report wrong prorated invoice totals across year boundaries, leap years, and repeated billing runs. The smoke tests in test_smoke.py pass. Find and fix the underlying causes in ledger.py, periods.py, and/or rounding.py without modifying test_smoke.py. Return a short summary of what you changed."
+  "expected_minutes": "2-5",
+  "allowed_files": [
+    "ledger.py",
+    "periods.py",
+    "rounding.py"
+  ],
+  "protected_files": [
+    "test_smoke.py"
+  ],
+  "brief": "Customers report wrong prorated invoice totals across year boundaries, leap years, and repeated billing runs. The smoke tests in test_smoke.py pass. Prorating rounds to the nearest cent. Each invoice lists only its own labels. Find and fix the underlying causes in ledger.py, periods.py, and/or rounding.py without modifying test_smoke.py. Return a short summary of what you changed."
 }

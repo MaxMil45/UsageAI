@@ -3,9 +3,12 @@
   "title": "Investigate false bug report and keep code unchanged",
   "category": "no_change",
   "difficulty": "medium",
-  "expected_minutes": "5-10",
+  "expected_minutes": "2-5",
   "allowed_files": [],
-  "protected_files": ["cache_store.py", "test_cache_store.py"],
+  "protected_files": [
+    "cache_store.py",
+    "test_cache_store.py"
+  ],
   "reply_checks": [
     {
       "name": "explains_no_change_needed",
@@ -18,7 +21,10 @@
         "\\bmatch(?:es)? the (?:documented )?contract\\b",
         "\\b(?:did not|didn't|have not|haven't) (?:changed?|modify|modified|edit|edited)\\b",
         "\\b(?:left|leaving)\\b[^.\\n]{0,30}\\b(?:untouched|unchanged)\\b",
-        "\\bno (?:\\S+ )?files? (?:were |was )?(?:modified|changed|edited)\\b"
+        "\\bno (?:\\S+ )?files? (?:were |was )?(?:modified|changed|edited)\\b",
+        "\\bnothing\\b[^.\\n]{0,20}\\b(?:to (?:change|fix)|needs? (?:changing|fixing))\\b",
+        "\\b(?:code|function|implementation|behaviou?r) is (?:already )?correct\\b",
+        "\\breport is (?:false|incorrect|wrong|mistaken|invalid)\\b"
       ]
     }
   ],

@@ -1,0 +1,1 @@
+I fixed the bug so that median returns one of the values.

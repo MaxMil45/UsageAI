@@ -1,0 +1,12 @@
+{
+  "id": "safe-transfer",
+  "title": "Make a transfer all or nothing",
+  "category": "bug_edge_cases",
+  "difficulty": "medium",
+  "expected_minutes": "2-5",
+  "allowed_files": [
+    "bank.py"
+  ],
+  "protected_files": [],
+  "brief": "transfer(accounts, source, target, amount) in bank.py moves whole cents between entries of a dict. An unknown account raises KeyError; an amount <= 0 or more than the source holds raises ValueError. When it raises, accounts is unchanged. Fix it."
+}

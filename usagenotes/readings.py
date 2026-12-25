@@ -19,6 +19,7 @@ MIN_LIMIT_WAIT = 10 * 60  # shorter waits are brief capacity throttles, not an a
 SAME_HIT = 10 * 60  # retries of one refusal state nearly the same reset time
 LOG_LOOKBACK = 35 * 24 * HOUR
 MIN_CALIBRATION_PCT = 5.0  # a smaller share used gives too rough a ratio
+AGREE = 3.0  # how far a logged refusal may differ from hand-entered readings
 
 _UNITS = {"d": 24 * HOUR, "h": HOUR, "m": 60, "s": 1}
 _PART = r"\d+(?:\.\d+)?\s*(?:days?|d|hours?|hrs?|h|minutes?|mins?|m|seconds?|secs?|s)(?![a-z])"
@@ -103,6 +104,37 @@ def gemini_steps(gemini_data: dict[str, Any]) -> Steps:
 
 def claude_steps(claude_data: dict[str, Any]) -> Steps:
     return [(m["ts"], m["units"]) for m in claude_data.get("msgs") or []]
+
+
+def codex_weight(inp: float, cache_read: float, cache_create: float, output: float) -> float:
+    return inp + 0.1 * cache_read + 1.5 * cache_create + 4.0 * output
+
+
+def codex_steps(codex_data: dict[str, Any]) -> Steps:
+    return [
+        (r["ts"], codex_weight(r["input"], r["cache_read"], r["cache_create"], r["output"]))
+        for r in codex_data.get("records") or []
+    ]
+
+
+def units_per_pct(readings: list[dict[str, Any]]) -> list[float]:
+    """Units that made up one percent of a session, from the last 10 usable readings."""
+    usable = [
+        r for r in sorted(readings, key=lambda r: r["at"])
+        if r.get("units")
+        and r.get("session_left") is not None
+        and 100.0 - r["session_left"] >= MIN_CALIBRATION_PCT
+    ]
+    ratio = lambda r: float(r["units"]) / (100.0 - r["session_left"])
+    by_hand = [ratio(r) for r in usable if r.get("source") == "manual"]
+    if by_hand:
+        # A logged refusal can be a brief throttle with little use behind it: drop the far-off ones.
+        middle = statistics.median(by_hand)
+        usable = [
+            r for r in usable
+            if r.get("source") == "manual" or middle / AGREE <= ratio(r) <= middle * AGREE
+        ]
+    return [ratio(r) for r in usable][-10:]
 
 
 def _used(steps: Steps, after: float, upto: float) -> float:
@@ -194,11 +226,7 @@ def current_state(readings: list[dict[str, Any]], steps: Steps, now: float) -> d
     if not session and not week:
         return None
     newest = max(session or week, key=lambda r: r["at"])
-    ratios = [
-        float(r["units"]) / (100.0 - r["session_left"])
-        for r in sorted(session, key=lambda r: r["at"])
-        if r.get("units") and 100.0 - r["session_left"] >= MIN_CALIBRATION_PCT
-    ][-10:]
+    ratios = units_per_pct(session)
     per_pct = statistics.median(ratios) if ratios else None
     out: dict[str, Any] = {
         "at": newest["at"],
@@ -207,6 +235,7 @@ def current_state(readings: list[dict[str, Any]], steps: Steps, now: float) -> d
         "session_resets_at": newest.get("session_resets_at"),
         "week_left": None,
         "week_resets_at": None,
+        "week_at": None,
         "since_pct": None,
         "used_pct": None,
         "resets_at": None,
@@ -216,6 +245,7 @@ def current_state(readings: list[dict[str, Any]], steps: Steps, now: float) -> d
         if (last_week.get("week_resets_at") or now + 1) > now:
             out["week_left"] = last_week["week_left"]
             out["week_resets_at"] = last_week.get("week_resets_at")
+            out["week_at"] = last_week["at"]
     if not session:
         return out
     end = newest.get("session_resets_at") or newest["at"] + WINDOW
@@ -245,7 +275,7 @@ def current_state(readings: list[dict[str, Any]], steps: Steps, now: float) -> d
     return out
 
 
-def _ago(seconds: float) -> str:
+def ago(seconds: float) -> str:
     minutes = int(seconds // 60)
     if minutes < 60:
         return f"{minutes}m"
@@ -268,7 +298,7 @@ def describe(state: dict[str, Any]) -> tuple[str, str]:
     if state["week_left"] is not None:
         reset = state["week_resets_at"]
         parts.append(f"week {state['week_left']:.0f}% left" + (f", resets {_clock(reset)}" if reset else ""))
-    real = f"Real reading, {_ago(state['age_seconds'])} old: {'; '.join(parts) or 'no current figure'}."
+    real = f"Real reading, {ago(state['age_seconds'])} old: {'; '.join(parts) or 'no current figure'}."
     if state["since_pct"] is not None:
         since = f"Estimate: about {state['since_pct']:.0f}% of a session used since then."
     elif state["session_left"] is not None:

@@ -1,0 +1,13 @@
+{
+  "id": "money-cents",
+  "title": "Move prices to whole cents",
+  "category": "multi_file",
+  "difficulty": "medium",
+  "expected_minutes": "2-5",
+  "allowed_files": [
+    "cart.py",
+    "money.py"
+  ],
+  "protected_files": [],
+  "brief": "cart.py and money.py use float dollars and print wrong totals. Change to whole cents: cart.total_cents(items) takes (price_cents, quantity) pairs and returns an int; money.format_money(cents) returns text such as '$12.05', '-$0.50' or '$0.00' (no thousands separators). cart.receipt(items) returns 'Total: ' plus the formatted total."
+}

@@ -1,0 +1,14 @@
+{
+  "id": "trace-machine",
+  "title": "Trace a small state machine",
+  "category": "code_reading",
+  "difficulty": "medium",
+  "expected_minutes": "2-5",
+  "allowed_files": [
+    "ANSWER.json"
+  ],
+  "protected_files": [
+    "machine.py"
+  ],
+  "brief": "Without changing any .py file, read machine.py and work out what run() returns. Write it to ANSWER.json as {\"state\": <string>, \"accepted\": <int>}."
+}

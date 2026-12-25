@@ -3,8 +3,12 @@
   "title": "Add per-tenant sliding-window rate limiting",
   "category": "small_feature",
   "difficulty": "medium",
-  "expected_minutes": "8-12",
-  "allowed_files": ["limiter.py"],
-  "protected_files": ["test_limiter.py"],
-  "brief": "Extend TenantRateLimiter in limiter.py with a sliding-window limit per tenant. Keep check(tenant_id, now=None) returning a Decision(allowed: bool, retry_after: float, remaining: int). Enforce max_requests inside window_seconds (sliding window, not fixed bucket), isolate tenants, handle timestamps that move backwards safely (do not crash or produce negative retry_after), and treat remaining as 0 when denied. Do not modify test_limiter.py. Return a short summary of your changes."
+  "expected_minutes": "2-5",
+  "allowed_files": [
+    "limiter.py"
+  ],
+  "protected_files": [
+    "test_limiter.py"
+  ],
+  "brief": "Extend TenantRateLimiter in limiter.py with a sliding-window limit per tenant. Keep check(tenant_id, now=None) returning a Decision(allowed: bool, retry_after: float, remaining: int). Enforce max_requests inside window_seconds (sliding window, not fixed bucket), isolate tenants, handle timestamps that move backwards safely (do not crash or produce negative retry_after), and treat remaining as 0 when denied. A request made window_seconds ago or earlier no longer counts; remaining is how many more would be allowed after this one; retry_after is 0.0 when allowed, else the seconds until a request would be allowed; denied requests are not counted. Do not modify test_limiter.py. Return a short summary of your changes."
 }

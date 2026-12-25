@@ -1,0 +1,12 @@
+{
+  "id": "slug-separators",
+  "title": "Fix a slug function",
+  "category": "bug_fix",
+  "difficulty": "easy",
+  "expected_minutes": "1-3",
+  "allowed_files": [
+    "slug.py"
+  ],
+  "protected_files": [],
+  "brief": "slugify(text) in slug.py is wrong. Contract: lower-case the text; every run of characters other than a-z and 0-9 becomes one '-'; no '-' at the start or end. Change only slug.py."
+}

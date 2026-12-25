@@ -1,0 +1,12 @@
+{
+  "id": "build-order",
+  "title": "Order jobs by their dependencies",
+  "category": "algorithm",
+  "difficulty": "hard",
+  "expected_minutes": "4-8",
+  "allowed_files": [
+    "order.py"
+  ],
+  "protected_files": [],
+  "brief": "Write order(deps) in order.py. deps maps a job name to the names it needs. Return every job (including ones only listed as needed) so that each comes after what it needs. Whenever several jobs are ready, take the alphabetically smallest next. A cycle raises ValueError."
+}

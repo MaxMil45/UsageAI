@@ -9,7 +9,8 @@ from typing import Any
 
 from .classify import KIND_RULES, KINDS
 from .privacy import BRIEF_BOILERPLATE_WORDS, is_scratch_project
-from .readings import claude_steps, current_state, gemini_steps
+from .insights import job_costs, usage_warnings
+from .readings import ago, claude_steps, codex_steps, current_state, describe, gemini_steps
 from .reread import analyze_rereading
 
 HOUR = 3600
@@ -305,6 +306,107 @@ def _length_bucket(turns: int) -> str:
     return "long"
 
 
+def _logged_codex_reading(rl: Any, steps: list[tuple[float, float]]) -> dict[str, Any] | None:
+    """The limits Codex itself logged, in the shape of a reading."""
+    if not isinstance(rl, dict):
+        return None
+    at = float(rl.get("ts") or rl.get("mtime") or 0)
+    if not at:
+        return None
+    out: dict[str, Any] = {"provider": "codex", "at": at, "source": "log"}
+    for key, default_min in (("primary", 300), ("secondary", 10080)):
+        win = rl.get(key)
+        if not isinstance(win, dict):
+            continue
+        minutes = int(win.get("window_minutes") or default_min)
+        name = "session" if minutes <= 360 else "week"
+        resets_at = int(win["resets_at"])
+        out[f"{name}_left"] = max(0.0, 100.0 - float(win["used_percent"]))
+        out[f"{name}_resets_at"] = resets_at
+        if name == "session":
+            out["units"] = sum(u for t, u in steps if resets_at - minutes * 60 < t <= at)
+    return out if len(out) > 3 else None
+
+
+def _allowance_rows(
+    states: dict[str, dict[str, Any] | None], claude_now: dict[str, Any], now: float
+) -> list[dict[str, Any]]:
+    """One figure per allowance window. A reading of the running session beats any range."""
+    rows: list[dict[str, Any]] = []
+
+    def add(label: str, figure: str, pct: float | None, rough: bool, detail: list[str],
+            resets_at: float | None, pace: dict[str, Any] | None, assumed: bool = False) -> None:
+        resets = ""
+        if resets_at and resets_at > now:
+            resets = f"{fmt_clock(resets_at)} (in {fmt_duration(resets_at - now)})"
+            if assumed:
+                resets += ", reset time assumed"
+        rows.append({
+            "label": label,
+            "figure": figure,
+            "used_pct": None if pct is None else round(pct, 1),
+            "rough": rough,
+            "level": warning_level(pct),
+            "detail": [d for d in detail if d],
+            "resets_text": resets,
+            "pace_text": pace["text"] if pace else "",
+            "runs_out_before_reset": bool(pace and pace["runs_out_before_reset"]),
+        })
+
+    def pace_for(pct: float, resets_at: float, length: float) -> dict[str, Any]:
+        return _pace_projection(used_pct=pct, window_start=resets_at - length, resets_at=resets_at, now=now)
+
+    for key, name in (("claude", "Claude"), ("codex", "ChatGPT"), ("gemini", "Gemini")):
+        state = states.get(key)
+        label = f"{name} 5 hours"
+        covered = bool(
+            state
+            and state["session_left"] is not None
+            and (state["session_resets_at"] or state["at"] + 5 * HOUR) > now
+        )
+        earlier = ""
+        if state and not covered:
+            earlier = f"Last real reading is {ago(state['age_seconds'])} old and not for the running session."
+        if covered:
+            used = float(state["used_pct"])
+            reset = state["session_resets_at"]
+            assumed = not reset
+            if assumed:
+                log_end = claude_now.get("resets_at") if key == "claude" else None
+                reset = log_end if log_end and log_end > now else state["at"] + 5 * HOUR
+            word = "at least" if state["since_pct"] is None else "about"
+            add(label, f"{word} {min(used, 100):.0f}% used", used, False, list(describe(state)),
+                reset, pace_for(used, reset, 5 * HOUR), assumed)
+        elif key == "claude" and claude_now.get("pct_high") and claude_now["active"]:
+            low, high = claude_now["pct_low"], claude_now["pct_high"]
+            add(label, f"{low:.0f}-{high:.0f}% used (rough)", high, True,
+                [earlier, "Rough range from past limit hits. Leaves out claude.ai web and desktop chats."],
+                claude_now["resets_at"],
+                {"text": "Could already be at the limit" if low < 100 <= high else claude_now["pace_text"],
+                 "runs_out_before_reset": claude_now["runs_out_before_reset"]})
+        elif state and state["used_pct"] is not None:
+            used = float(state["used_pct"])
+            reset = state["resets_at"]
+            add(label, f"about {min(used, 100):.0f}% used (rough)", used, True, [earlier],
+                reset, pace_for(used, reset, 5 * HOUR) if reset else None)
+        elif key == "claude" and not claude_now["active"]:
+            add(label, "0% used (rough)", 0.0, True, [earlier, "No session running in the logs."], None, None)
+        elif key == "claude":
+            add(label, "no percentage yet", None, True,
+                [earlier, "Enter a reading with: python -m usagenotes reading claude"], claude_now.get("resets_at"), None)
+        else:
+            add(label, "no reading", None, True,
+                [earlier, f"Enter one with: python -m usagenotes reading {key}"], None, None)
+
+        if state and state["week_left"] is not None:
+            used = 100.0 - state["week_left"]
+            reset = state["week_resets_at"]
+            add(f"{name} week", f"{used:.0f}% used", used, False,
+                [f"Real reading, {ago(now - state['week_at'])} old."],
+                reset, pace_for(used, reset, 7 * 24 * HOUR) if reset else None)
+    return rows
+
+
 def analyze_now(
     claude_data: dict[str, Any],
     codex_data: dict[str, Any],
@@ -428,12 +530,20 @@ def analyze_now(
         "dups_skipped": int(gemini_data.get("dups_skipped") or 0),
     }
 
+    x_steps = codex_steps(codex_data)
+    x_readings = list(codex_data.get("readings") or [])
+    logged = _logged_codex_reading(rl, x_steps)
+    if logged:
+        x_readings.append(logged)
+    states = {
+        "claude": current_state(claude_data.get("readings") or [], claude_steps(claude_data), now),
+        "codex": current_state(x_readings, x_steps, now),
+        "gemini": current_state(gemini_data.get("readings") or [], gemini_steps(gemini_data), now),
+    }
+
     return {
-        "readings": {
-            "claude": current_state(claude_data.get("readings") or [], claude_steps(claude_data), now),
-            "codex": current_state(codex_data.get("readings") or [], [], now),
-            "gemini": current_state(gemini_data.get("readings") or [], gemini_steps(gemini_data), now),
-        },
+        "readings": states,
+        "allowance": _allowance_rows(states, claude_now, now),
         "codex": codex_windows,
         "claude": claude_now,
         "gemini": gemini_now,
@@ -1244,7 +1354,18 @@ def build_snapshot(
     words = analyze_words(jobs, provider="claude", exclude_names=exclude_names)
     outcomes = analyze_outcomes(claude_period_bd, codex_period_bd, merged_prs, marks)
 
+    readings = {
+        "claude": claude_data.get("readings") or [],
+        "codex": codex_data.get("readings") or [],
+        "gemini": gemini_data.get("readings") or [],
+    }
+    logged = _logged_codex_reading(codex_data.get("rate_limits"), codex_steps(codex_data))
+    if logged:
+        readings["codex"] = readings["codex"] + [logged]
+
     return {
+        "job_costs": job_costs(jobs, readings),
+        "warnings": {**usage_warnings(relabeled_claude_period, readings["claude"], now), "days": lookback_days},
         "generated_at": now,
         "generated_text": dt.datetime.fromtimestamp(now).strftime("%Y-%m-%d %H:%M"),
         "lookback_days": lookback_days,

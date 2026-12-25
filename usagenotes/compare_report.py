@@ -10,6 +10,7 @@ from pathlib import Path
 from typing import Any
 
 from .cache import atomic_write_text
+from .compare_stats import compare_pair, detectable_lines
 from .report import BASE_CSS
 from .reread import claude_weight, step_token_costs
 
@@ -156,6 +157,66 @@ def summarize_group(records: list[dict[str, Any]]) -> list[dict[str, Any]]:
     return rows
 
 
+def _per_task(records: list[dict[str, Any]], row: dict[str, Any]) -> dict[str, tuple[float, float]]:
+    """{task_id: (share of this row's runs that solved it, mean tokens of completed runs)}."""
+    key = (row["provider"], row["model"], row["effort"], row["tools_key"])
+    mine: dict[str, list[dict[str, Any]]] = collections.defaultdict(list)
+    for x in records:
+        got = (str(x.get("provider") or "unknown"), str(x.get("model") or "unknown"),
+               str(x.get("effort") or "default"), _tools_key(x))
+        if got == key:
+            mine[str(x.get("task_id") or "")].append(x)
+    out = {}
+    for tid, runs in mine.items():
+        tokens = [
+            sum(int((x.get("tokens") or {}).get(k) or 0) for k in ("input", "cache_read", "cache_write", "output"))
+            for x in runs if x.get("outcome") in ("ok", "failed_checks")
+        ]
+        out[tid] = (sum(map(_is_solved, runs)) / len(runs), statistics.mean(tokens) if tokens else 0.0)
+    return out
+
+
+def _comparison_html(records: list[dict[str, Any]], rows: list[dict[str, Any]], task_count: int) -> str:
+    def name(r: dict[str, Any]) -> str:
+        return f"{r['model']} ({r['effort']})"
+
+    lines: list[str] = []
+    spreads: list[float] = []
+    per = [_per_task(records, r) for r in rows]
+    for i, a in enumerate(rows):
+        for j in range(i + 1, len(rows)):
+            b = rows[j]
+            res = compare_pair(per[i], per[j])
+            if not res["tasks"]:
+                continue
+            if res["log_sd"] is not None:
+                spreads.append(res["log_sd"])
+            if res["pass_differs"]:
+                better = a if res["only_a"] > res["only_b"] else b
+                passed = f"{name(better)} solved more tasks"
+            else:
+                passed = "no difference found"
+            passed += f" (only the first: {res['only_a']}, only the second: {res['only_b']}, p={res['p_pass']:.2f})"
+            ratio = res["token_ratio"]
+            if ratio is None:
+                used = "too few completed tasks to compare"
+            elif res["tokens_differ"]:
+                more, times = (a, ratio) if ratio > 1 else (b, 1 / ratio)
+                used = f"{name(more)} used about {times:.2f}x the tokens"
+            else:
+                used = f"no difference found (first/second {ratio:.2f}x)"
+            lines.append(
+                f"<li><strong>{_esc(name(a))}</strong> and <strong>{_esc(name(b))}</strong>, "
+                f"{res['tasks']} shared tasks. Passes: {_esc(passed)}. Tokens: {_esc(used)}.</li>"
+            )
+    found = "".join(lines) or "<li>Two models with shared tasks are needed for a comparison.</li>"
+    limits = "".join(
+        f"<p class='sub'>{_esc(line)}</p>"
+        for line in detectable_lines(task_count, statistics.median(spreads) if spreads else None)
+    )
+    return f"<h3>Task by task</h3><ul class='compact'>{found}</ul>{limits}"
+
+
 def render_compare_html(
     records: list[dict[str, Any]],
     *,
@@ -183,23 +244,12 @@ def render_compare_html(
 
     for (tsv, cliv), grecs in sorted(groups.items(), reverse=True):
         rows = summarize_group(grecs)
-        few_runs = any(r["runs"] < 3 or r["min_repeats_per_task"] < 3 for r in rows)
-        single_run = all(r["runs"] <= 1 for r in rows) or any(r["min_repeats_per_task"] <= 1 for r in rows)
-
-        if single_run:
-            unc_note = (
-                "<strong>Difference is not clear.</strong> At least one model has only 1 run per task. "
-                "Never declare a winner from a single run."
-            )
-        elif few_runs:
-            unc_note = (
-                "<strong>Difference is not clear.</strong> Few repeats were run (fewer than 3 per task for at least one model). "
-                "Treat small gaps as noise."
-            )
-        else:
-            unc_note = (
-                "<strong>Read ranges, not just medians.</strong> Small differences across 3 repeats may still be random variation."
-            )
+        unc_note = (
+            "<strong>Compared task by task.</strong> \"No difference found\" means this set could not "
+            "tell the models apart, not that they perform alike."
+        )
+        if any(r["min_repeats_per_task"] <= 1 for r in rows):
+            unc_note += " One run per task: never judge a model from a single task."
 
         body = []
         for r in rows:
@@ -223,6 +273,7 @@ def render_compare_html(
         model_labels = [(r["provider"], r["model"], r["effort"], r["tools_key"]) for r in rows]
         m_headers = "".join(f"<th><code>{_esc(m)}</code><br><span class='sub'>{_esc(p)} · {_esc(e)} · {_esc(tk)}</span></th>" for p, m, e, tk in model_labels)
         t_rows = []
+        per_model = [_per_task(grecs, r) for r in rows]
         for tid in task_ids:
             cells = []
             for p, m, e, tk in model_labels:
@@ -239,7 +290,12 @@ def render_compare_html(
                 non_ok = ", ".join(f"{k}:{v}" for k, v in sorted(ocs.items()) if k not in ("ok", "failed_checks"))
                 extra = f"<br><span class='sub'>{_esc(non_ok)}</span>" if non_ok else ""
                 cells.append(f"<td>{cp}/{ct} ({len(matching)}r){extra}</td>")
-            t_rows.append(f"<tr><td><code>{_esc(tid)}</code></td>{''.join(cells)}</tr>")
+            solved_shares = [p[tid][0] for p in per_model if tid in p]
+            flat = ""
+            if len(solved_shares) > 1 and (min(solved_shares) == 1.0 or max(solved_shares) == 0.0):
+                which = "all passed" if min(solved_shares) == 1.0 else "all failed"
+                flat = f"<br><span class='sub'>uninformative: {which}</span>"
+            t_rows.append(f"<tr><td><code>{_esc(tid)}</code>{flat}</td>{''.join(cells)}</tr>")
 
         providers_in_group = sorted({r["provider"] for r in rows})
         tool_sets_in_group = sorted({r["tools_key"] for r in rows})
@@ -256,10 +312,11 @@ def render_compare_html(
             f"<h2>Task set <code>{_esc(tsv)}</code> · CLI <code>{_esc(cliv)}</code></h2>"
             f"<div class='note'>{unc_note}</div>"
             f"{tool_note}"
+            f"{_comparison_html(grecs, rows, len(task_ids))}"
             f"<div class='table-wrap'><table><thead><tr>"
             f"<th>Model</th><th class='num'>Checks</th><th class='num'>Time (med, range)</th>"
             f"<th class='num'>Tokens (med, range)</th><th class='num'>Steps</th>"
-            f"<th class='num'>Est. cost / solved</th><th class='num'>Bad edits</th><th>Outcomes</th>"
+            f"<th class='num'>Est. cost / solved (failed runs included)</th><th class='num'>Bad edits</th><th>Outcomes</th>"
             f"</tr></thead><tbody>{''.join(body)}</tbody></table></div>"
             f"<h3>By task</h3>"
             f"<div class='table-wrap'><table><thead><tr><th>Task</th>{m_headers}</tr></thead>"
@@ -286,7 +343,7 @@ def render_compare_html(
 <section>
   <h2>What this test does not measure</h2>
   <ul class="compact">{not_measured_html}</ul>
-  <p class="sub">Cost per solved task uses approximate API-style token ratios (not exact subscription billing). Never judge a model from a single run.</p>
+  <p class="sub">Cost per solved task uses approximate API-style token ratios (not exact subscription billing).</p>
 </section>
 <footer>UsageNotes · fair model test report · read-only local data</footer>
 </div>

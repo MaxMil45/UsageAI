@@ -1,0 +1,12 @@
+{
+  "id": "page-count",
+  "title": "Fix pagination at the edges",
+  "category": "bug_fix",
+  "difficulty": "easy",
+  "expected_minutes": "1-3",
+  "allowed_files": [
+    "pages.py"
+  ],
+  "protected_files": [],
+  "brief": "paginate(items, page, size) in pages.py returns {'items': [...], 'total_pages': n}. Pages start at 1. No items means 0 pages. A page past the end has no items. page < 1 or size < 1 raises ValueError. Fix it."
+}

@@ -1,0 +1,14 @@
+{
+  "id": "trace-settings",
+  "title": "Trace which settings win",
+  "category": "code_reading",
+  "difficulty": "easy",
+  "expected_minutes": "1-3",
+  "allowed_files": [
+    "ANSWER.json"
+  ],
+  "protected_files": [
+    "settings.py"
+  ],
+  "brief": "Without changing any .py file, read settings.py and work out what load() returns. Write it to ANSWER.json as {\"timeout\": <int>, \"retries\": <int>}."
+}

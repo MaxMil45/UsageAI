@@ -1,0 +1,12 @@
+{
+  "id": "small-calculator",
+  "title": "Evaluate arithmetic text",
+  "category": "algorithm",
+  "difficulty": "hard",
+  "expected_minutes": "4-8",
+  "allowed_files": [
+    "calc.py"
+  ],
+  "protected_files": [],
+  "brief": "Write evaluate(text) in calc.py for whole-number expressions with + - * , parentheses, unary minus and spaces, using the usual precedence. Return an int. Anything else, including '**', '/', names, decimals, an empty string or unbalanced parentheses, raises ValueError."
+}
