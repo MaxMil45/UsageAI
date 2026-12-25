@@ -6,7 +6,7 @@ import html
 from pathlib import Path
 from typing import Any
 
-from .actions import advice as action_advice
+from .actions import MIN_CHATS as ACTION_MIN_CHATS, advice as action_advice
 from .insights import fmt_share, job_cost_lines, warning_lines
 from .plan import PACE, UNKNOWN, count_text
 
@@ -315,32 +315,45 @@ def render_html(snapshot: dict[str, Any], notes_stats: dict[str, int] | None = N
 
     # --- Sections: warnings and job cost ---
     actions = snapshot.get("actions") or {}
-    advice = (warning_lines(snapshot["warnings"]) if snapshot.get("warnings") else []) + action_advice(actions)
+    g_actions = snapshot.get("gemini_actions") or {}
+    claude_tips = (warning_lines(snapshot["warnings"]) if snapshot.get("warnings") else []) + action_advice(actions)
+    gemini_tips = action_advice(g_actions, "Gemini")
+    warnings_parts: list[str] = []
+    if claude_tips:
+        warnings_parts.append("<h3>Claude</h3><ul>" + "".join(f"<li>{_esc(line)}</li>" for line in claude_tips) + "</ul>")
+    if gemini_tips:
+        warnings_parts.append("<h3>Gemini</h3><ul>" + "".join(f"<li>{_esc(line)}</li>" for line in gemini_tips) + "</ul>")
     warnings_html = (
-        "<ul>" + "".join(f"<li>{_esc(line)}</li>" for line in advice) + "</ul>"
-        if advice
+        "".join(warnings_parts)
+        if warnings_parts
         else "<p class='sub'>Nothing to change right now.</p>"
-    ) + "<p class='sub'>From Claude logs only. Extra costs are estimates.</p>"
+    ) + "<p class='sub'>Claude and Gemini are shown separately and never combined. Extra costs are estimates.</p>"
 
-    # --- Section: which actions cost most ---
-    actions_html = ""
-    if actions.get("available"):
+    def _actions_block(data: dict[str, Any], heading: str, sub: str, share_col: str, provider: str) -> str:
+        if not data.get("available"):
+            return ""
+        if provider != "Claude" and data.get("chats", 0) < ACTION_MIN_CHATS:
+            return (
+                f"<section><h2>{_esc(heading)}</h2>"
+                f"<p class='sub'>{_esc(provider)}: too few chats ({data.get('chats', 0)} in {data['days']} days; "
+                f"need at least {ACTION_MIN_CHATS}) to break down actions.</p></section>"
+            )
+        section_id = "actions" if provider == "Claude" else "gemini-actions"
         a_rows = "".join(
             f"<tr><td>{_esc(r['action'])}</td><td class='num'>{r['share_pct']:.1f}%{_mini_bar(r['share_pct'])}</td>"
             f"<td class='num'>{format(r['times'], ',') if r['times'] else ''}</td>"
             f"<td class='num'>{format(r['tokens_each'], ',') if r['tokens_each'] else ''}</td></tr>"
-            for r in actions["rows"]
+            for r in data["rows"]
         )
         o_rows = "".join(
             f"<tr><td>{_esc(o['label'])}</td><td class='num'>{o['chats']}</td><td class='num'>{o['median_steps']}</td>"
             f"<td class='num'>{o['median_units']:.2f} u</td><td class='num'>{o['share_pct']:.0f}%</td></tr>"
-            for o in actions["openings"]
+            for o in data["openings"]
         )
-        actions_html = (
-            "<section id='actions'><h2>Which actions use the most</h2>"
-            f"<p class='sub'>Claude logs only, last {actions['days']} days, {actions['steps']:,} steps. Each share counts the text "
-            "when it arrived and every time the chat read it again. Estimates.</p>"
-            "<div class='table-wrap'><table><thead><tr><th>Action</th><th class='num'>Share of Claude use</th><th class='num'>Times</th>"
+        return (
+            f"<section id='{section_id}'><h2>{_esc(heading)}</h2>"
+            f"<p class='sub'>{_esc(sub)}</p>"
+            f"<div class='table-wrap'><table><thead><tr><th>Action</th><th class='num'>{_esc(share_col)}</th><th class='num'>Times</th>"
             f"<th class='num'>Tokens each</th></tr></thead><tbody>{a_rows}</tbody></table></div>"
             + (
                 "<h3>How the first request was written</h3><p class='sub'>Open-ended means words such as continue, next step, improve "
@@ -351,6 +364,21 @@ def render_html(snapshot: dict[str, Any], notes_stats: dict[str, int] | None = N
             )
             + "</section>"
         )
+
+    # --- Section: which actions cost most ---
+    actions_html = _actions_block(
+        actions,
+        "Which actions use the most",
+        f"Claude logs only, last {actions.get('days', 30)} days, {actions.get('steps', 0):,} steps. Each share counts the text when it arrived and every time the chat read it again. Estimates.",
+        "Share of Claude use",
+        "Claude",
+    ) + _actions_block(
+        g_actions,
+        "Which actions use the most (Gemini)",
+        f"Antigravity logs only, last {g_actions.get('days', 30)} days, {g_actions.get('chats', 0)} chats, {g_actions.get('steps', 0):,} steps. Separate from Claude; never added together. Each share counts the text when it arrived and every time the chat read it again. Estimates.",
+        "Share of Gemini use",
+        "Gemini",
+    )
 
     # --- Section: what fits now ---
     plan_html = "".join(

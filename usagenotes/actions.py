@@ -19,6 +19,7 @@ from .cache import get_cached_entry, load_cache, prune_cache, put_cached_entry, 
 from .parsers import _claude_model_weight, _parse_iso_ts
 
 RULES_VERSION = 1  # raise it when the rules below change, so cached files are read again
+GEMINI_RULES_VERSION = 1
 KEEP_DAYS = 95
 PAUSE = 60 * 60  # the longest a chat stays cached
 DROP = 0.7  # a chat this much smaller than one step earlier was shortened
@@ -58,20 +59,22 @@ OPENINGS = {"open": "short and open-ended", "short": "short and specific", "brie
 
 def action_of(name: str, inp: Any) -> str:
     low = name.lower()
-    if low in ("bash", "powershell"):
-        command = str(inp.get("command") or "") if isinstance(inp, dict) else ""
+    if low in ("bash", "powershell", "run_command"):
+        command = str(inp.get("command") or inp.get("CommandLine") or "") if isinstance(inp, dict) else ""
         return next((label for label, rule in _SHELL if rule.search(command)), "Other commands")
-    if low in ("read", "grep", "glob"):
+    if low in ("read", "read_file", "grep", "glob"):
         return READING
-    if low in ("write", "edit", "multiedit", "notebookedit"):
+    if low in ("write", "write_file", "edit", "edit_file", "multiedit", "notebookedit"):
         return "Saving files (the tool's answer)"
-    if low in ("websearch", "webfetch"):
+    if low in ("websearch", "search_web", "webfetch"):
         return "Web search and pages"
-    if low in ("agent", "task"):
+    if low in ("agent", "task", "invoke_subagent", "delegate_task", "mcp_t3-code_delegate_task"):
         return "Subagents (their reports)"
     if "browser" in low or "preview" in low or "chrome" in low:
         return "Browser work"
-    return "Connected tools (MCP)" if low.startswith("mcp__") else "Other tools"
+    if low.startswith("mcp__") or low.startswith("mcp_") or low == "call_mcp_tool":
+        return "Connected tools (MCP)"
+    return "Other tools"
 
 
 def opening_of(text: str) -> str:
@@ -201,9 +204,87 @@ def _written(step: dict[str, Any], per_token: float) -> dict[str, float]:
     return visible
 
 
-def summarize_file(path: Path, is_subagent: bool) -> dict[str, Any]:
+def _count_images(media: Any) -> int:
+    if not isinstance(media, list):
+        return 0
+    return sum(
+        1 for item in media
+        if isinstance(item, dict) and str(item.get("mime_type") or "").lower().startswith("image/")
+    )
+
+
+def _read_gemini_steps(path: Path) -> tuple[list[dict[str, Any]], str | None]:
+    """One entry per Gemini/Antigravity model call, from transcript_full.jsonl (or transcript.jsonl)."""
+    steps: list[dict[str, Any]] = []
+    pending: list[str] = []
+    arrived: list[tuple[str, int, int]] = []
+    opening: str | None = None
+    with open(path, encoding="utf-8", errors="replace") as fh:
+        for line in fh:
+            line = line.strip()
+            if not line:
+                continue
+            try:
+                obj = json.loads(line)
+            except ValueError:
+                continue
+            if not isinstance(obj, dict):
+                continue
+            kind = obj.get("type")
+            if kind == "USER_INPUT":
+                text = str(obj.get("content") or "")
+                arrived.append((MESSAGES, len(text), _count_images(obj.get("media"))))
+                if opening is None and text.strip():
+                    opening = opening_of(text)
+            elif kind == "SYSTEM_MESSAGE":
+                arrived.append((NOTICES, len(str(obj.get("content") or "")), 0))
+            elif kind == "GENERIC":
+                label = pending.pop(0) if pending else "Other tools"
+                arrived.append((label, len(str(obj.get("content") or "")), _count_images(obj.get("media"))))
+            elif kind in ("PLANNER_RESPONSE", "CHECKPOINT"):
+                pending = []
+                tool_calls = obj.get("tool_calls") if kind == "PLANNER_RESPONSE" else None
+                calls: list[str] = []
+                cmd_chars = 0
+                for tc in tool_calls if isinstance(tool_calls, list) else []:
+                    if not isinstance(tc, dict):
+                        continue
+                    inp = tc.get("args")
+                    label = action_of(str(tc.get("name") or ""), inp)
+                    pending.append(label)
+                    calls.append(label)
+                    if inp is not None:
+                        cmd_chars += len(json.dumps(inp, ensure_ascii=False))
+                ts = _parse_iso_ts(obj.get("created_at"))
+                new, again = _number(obj, "input_tokens"), _number(obj, "cache_read_tokens")
+                if ts is None or new + again <= 0:
+                    continue
+                steps.append({
+                    "ts": ts,
+                    "size": new + again,
+                    "sent_new": new,
+                    "input_cost": new + 0.1 * again,
+                    "again_cost": 0.1 * again,
+                    "out": _number(obj, "output_tokens"),
+                    "weight": 1.0,
+                    "arrived": arrived,
+                    "calls": calls,
+                    "reply_chars": len(str(obj.get("content") or "")),
+                    "command_chars": cmd_chars,
+                })
+                arrived = []
+    return steps, opening
+
+
+def summarize_steps(
+    steps: list[dict[str, Any]],
+    opening: str | None,
+    is_subagent: bool = False,
+    *,
+    new_mult: float = 2.0,
+    out_mult: float = 5.0,
+) -> dict[str, Any]:
     """Costs per day and action in the units used elsewhere (weighted million input tokens)."""
-    steps, opening = _read_steps(path)
     per_token = _chars_per_token(steps)
     n = len(steps)
     fresh = [i == 0 or s["size"] < DROP * steps[i - 1]["size"] for i, s in enumerate(steps)]
@@ -211,7 +292,7 @@ def summarize_file(path: Path, is_subagent: bool) -> dict[str, Any]:
     for i, step in enumerate(steps):
         added[i] = float(step["size"] if fresh[i] else max(0, step["size"] - steps[i - 1]["size"]))
         old = step["size"] - added[i]
-        new_cost[i] = min(step["input_cost"], 2.0 * added[i]) if old > 0 else step["input_cost"]
+        new_cost[i] = min(step["input_cost"], new_mult * added[i]) if old > 0 else step["input_cost"]
         again_price[i] = (step["input_cost"] - new_cost[i]) / old if old > 0 else 0.0
     later = [0.0] * (n + 1)  # what one token present at step i costs from step i on
     for i in range(n - 1, -1, -1):
@@ -231,7 +312,7 @@ def summarize_file(path: Path, is_subagent: bool) -> dict[str, Any]:
             d[kind][key] = d[kind].get(key, 0) + value
 
         weight = step["weight"]
-        cost = (step["input_cost"] + 5.0 * step["out"]) * weight
+        cost = (step["input_cost"] + out_mult * step["out"]) * weight
         d["total"] += cost
         d["steps"] += 1
         band = str(min(4, step["size"] // 100_000))
@@ -241,7 +322,7 @@ def summarize_file(path: Path, is_subagent: bool) -> dict[str, Any]:
         for label in step["calls"]:
             add("count", label, 1)
         for label, tokens in _written(step, per_token).items():
-            add("cost", label, 5.0 * tokens * weight)
+            add("cost", label, out_mult * tokens * weight)
             add("tokens", label, tokens)
 
         if fresh[i]:
@@ -263,7 +344,7 @@ def summarize_file(path: Path, is_subagent: bool) -> dict[str, Any]:
             again = step["sent_new"] - added[i]
             if again > step["size"] / 2 and step["ts"] - before["ts"] < PAUSE:
                 d["lost"] += 1
-                d["lost_cost"] += 1.9 * again * weight
+                d["lost_cost"] += (new_mult - 0.1) * again * weight
         guess = sum(t for _, t in items)
         carried = later[i + 1] if i + 1 < n and not fresh[i + 1] else 0.0
         for label, tokens in items:
@@ -278,10 +359,79 @@ def summarize_file(path: Path, is_subagent: bool) -> dict[str, Any]:
         chat = {
             "opening": opening,
             "steps": n,
-            "units": sum((s["input_cost"] + 5.0 * s["out"]) * s["weight"] for s in steps) / 1e6,
+            "units": sum((s["input_cost"] + out_mult * s["out"]) * s["weight"] for s in steps) / 1e6,
             "ts": steps[0]["ts"],
         }
     return {"days": days, "chat": chat}
+
+
+def summarize_file(path: Path, is_subagent: bool) -> dict[str, Any]:
+    """Costs per day and action in the units used elsewhere (weighted million input tokens)."""
+    steps, opening = _read_steps(path)
+    return summarize_steps(steps, opening, is_subagent)
+
+
+def summarize_gemini_file(path: Path) -> dict[str, Any]:
+    """Costs per day and action for one Gemini/Antigravity transcript."""
+    steps, opening = _read_gemini_steps(path)
+    return summarize_steps(steps, opening, new_mult=1.0, out_mult=4.0)
+
+
+def _gemini_transcripts(gemini_dir: Path, t3_dir: Path) -> list[Path]:
+    """Locate Antigravity transcript_full.jsonl (or transcript.jsonl) files, deduped by chat id."""
+    roots: list[Path] = []
+    if (gemini_dir / "brain").exists():
+        roots.append(gemini_dir / "brain")
+    prov = t3_dir / "providers" / "antigravity"
+    if prov.exists():
+        try:
+            roots.extend(p / "antigravity-acp" / "brain" for p in prov.iterdir() if (p / "antigravity-acp" / "brain").exists())
+        except OSError:
+            pass
+    best: dict[str, tuple[bool, float, Path]] = {}
+    for root in roots:
+        for name, is_full in (("transcript_full.jsonl", True), ("transcript.jsonl", False)):
+            try:
+                found = sorted(root.glob(f"*/.system_generated/logs/{name}"))
+            except OSError:
+                continue
+            for path in found:
+                cid = path.parents[2].name
+                try:
+                    mtime = path.stat().st_mtime
+                except OSError:
+                    continue
+                prev = best.get(cid)
+                if prev is None or (is_full, mtime) > (prev[0], prev[1]):
+                    best[cid] = (is_full, mtime, path)
+    return [entry[2] for _, entry in sorted(best.items())]
+
+
+def load_gemini_actions(gemini_dir: Path, t3_dir: Path, data_dir: Path, now: float, lookback_days: int = 30) -> dict[str, Any]:
+    """Summaries of recent Gemini/Antigravity transcripts, cached in `data/gemini_actions_cache.json`."""
+    cache_path = data_dir / "gemini_actions_cache.json"
+    cache = load_cache(cache_path)
+    if cache.get("rules") != GEMINI_RULES_VERSION:
+        cache = {"files": {}, "rules": GEMINI_RULES_VERSION}
+    live: set[str] = set()
+    files = []
+    for path in _gemini_transcripts(gemini_dir, t3_dir):
+        try:
+            if path.stat().st_mtime < now - KEEP_DAYS * 86400:
+                continue
+            data, sig = get_cached_entry(cache, path)
+            if sig is None:
+                continue
+            if data is None:
+                data = summarize_gemini_file(path)
+                put_cached_entry(cache, sig, data)
+        except OSError:
+            continue
+        live.add(sig[0])
+        files.append(data)
+    prune_cache(cache, live)
+    save_cache(cache_path, cache)
+    return combine(files, now, lookback_days)
 
 
 def load_actions(claude_dir: Path, data_dir: Path, now: float, lookback_days: int = 30) -> dict[str, Any]:
@@ -320,10 +470,14 @@ def combine(files: list[dict[str, Any]], now: float, lookback_days: int = 30) ->
     sums: collections.Counter[str] = collections.Counter()
     starts: list[int] = []
     chats: dict[str, list[dict[str, Any]]] = collections.defaultdict(list)
+    active_chats = 0
     for data in files:
+        had_steps = False
         for day, d in data["days"].items():
             if day < since:
                 continue
+            if d["steps"] > 0:
+                had_steps = True
             cost.update(d["cost"])
             count.update(d["count"])
             tokens.update(d["tokens"])
@@ -333,6 +487,8 @@ def combine(files: list[dict[str, Any]], now: float, lookback_days: int = 30) ->
             for band, (n, c) in d["sizes"].items():
                 sizes[band][0] += n
                 sizes[band][1] += c
+        if had_steps:
+            active_chats += 1
         chat = data["chat"]
         if chat and chat["ts"] >= now - lookback_days * 86400:
             chats[chat["opening"]].append(chat)
@@ -366,6 +522,7 @@ def combine(files: list[dict[str, Any]], now: float, lookback_days: int = 30) ->
         "available": total > 0,
         "days": lookback_days,
         "steps": int(sums["steps"]),
+        "chats": active_chats,
         "rows": rows,
         "start_tokens": int(statistics.median(starts)) if starts else 0,
         "lookups": int(sums["lookups"]),
@@ -377,31 +534,31 @@ def combine(files: list[dict[str, Any]], now: float, lookback_days: int = 30) ->
     }
 
 
-def advice(a: dict[str, Any]) -> list[str]:
+def advice(a: dict[str, Any], provider: str = "Claude") -> list[str]:
     """What to do differently, largest measured share first. Shares overlap, so never add them up."""
-    if not a.get("available") or a["steps"] < MIN_STEPS:
+    if not a.get("available") or a["steps"] < MIN_STEPS or a.get("chats", MIN_CHATS) < MIN_CHATS:
         return []
     by = {r["action"]: r["share_pct"] for r in a["rows"]}
     found: list[tuple[float, str]] = []
     if by.get(START, 0) >= 5 and a["start_tokens"] >= BIG_START:
         found.append((by[START], (
             f"Trim what every chat starts with: about {a['start_tokens'] / 1000:.0f}k tokens before any work, "
-            f"{by[START]:.0f}% of Claude use with re-reading. Turn off skills, plugins and connectors you do not use."
+            f"{by[START]:.0f}% of {provider} use with re-reading. Turn off skills, plugins and connectors you do not use."
         )))
     if by.get(THINKING, 0) >= 10:
         found.append((by[THINKING], (
-            f"Match the effort level to the job: thinking is about {by[THINKING]:.0f}% of Claude use. "
+            f"Match the effort level to the job: thinking is about {by[THINKING]:.0f}% of {provider} use. "
             "Keep high effort for hard problems."
         )))
     if by.get(READING, 0) >= 5:
         found.append((by[READING], (
-            f"Name the files and lines to look at: reading and searching is about {by[READING]:.0f}% of Claude use. "
+            f"Name the files and lines to look at: reading and searching is about {by[READING]:.0f}% of {provider} use. "
             "Keep short project notes so it is not searched again."
         )))
     if a["lookup_share_pct"] >= 3:
         found.append((a["lookup_share_pct"], (
             f"Ask for lookups to be combined into one step: {a['lookups']:,} came straight after another lookup, "
-            f"and re-reading the chat for them was {a['lookup_share_pct']:.0f}% of Claude use (the most you could save)."
+            f"and re-reading the chat for them was {a['lookup_share_pct']:.0f}% of {provider} use (the most you could save)."
         )))
     big = {k: v for k, v in a["step_cost_by_size"].items() if k >= 2}
     if big:
@@ -411,10 +568,18 @@ def advice(a: dict[str, Any]) -> list[str]:
             f"{times:.1f} times one under 100k."
         )))
     if a["cache_lost_share_pct"] >= 1:
-        found.append((a["cache_lost_share_pct"], (
-            f"Avoid changing model, effort or tools halfway through a chat, which can make it load anew: "
-            f"{a['cache_lost']} steps did so without a long pause, about {a['cache_lost_share_pct']:.0f}% of Claude use."
-        )))
+        if provider == "Claude":
+            msg = (
+                f"Avoid changing model, effort or tools halfway through a chat, which can make it load anew: "
+                f"{a['cache_lost']} steps did so without a long pause, about {a['cache_lost_share_pct']:.0f}% of Claude use."
+            )
+        else:
+            msg = (
+                f"Some chats reloaded without a long pause: {a['cache_lost']} steps did so within an hour, "
+                f"about {a['cache_lost_share_pct']:.0f}% of {provider} use. "
+                "Avoid changing model, effort or tools mid-chat; short pauses can also miss the cache."
+            )
+        found.append((a["cache_lost_share_pct"], msg))
     kinds = {o["opening"]: o for o in a["openings"]}
     if "open" in kinds and "short" in kinds:
         o, s = kinds["open"], kinds["short"]
@@ -427,10 +592,16 @@ def advice(a: dict[str, Any]) -> list[str]:
     return [line for _, line in sorted(found, key=lambda f: -f[0])]
 
 
-def action_lines(a: dict[str, Any], limit: int = 6) -> list[str]:
+def action_lines(a: dict[str, Any], limit: int = 6, provider: str = "Claude") -> list[str]:
     if not a.get("available"):
         return []
-    out = [f"What used the most of Claude in {a['days']} days, with the re-reading it caused (estimate):"]
+    if provider != "Claude" and a.get("chats", 0) < MIN_CHATS:
+        return [f"{provider}: too few chats ({a.get('chats', 0)} in {a['days']} days; need at least {MIN_CHATS}) to break down actions."]
+    if provider == "Claude":
+        header = f"What used the most of Claude in {a['days']} days, with the re-reading it caused (estimate):"
+    else:
+        header = f"What used the most of {provider} (Antigravity logs) in {a['days']} days, with the re-reading it caused (estimate, {a['chats']} chats):"
+    out = [header]
     for r in a["rows"][:limit]:
         each = f", {r['times']:,} times, about {r['tokens_each']:,} tokens each" if r["tokens_each"] else ""
         out.append(f"  {r['share_pct']:.0f}%  {r['action']}{each}")
