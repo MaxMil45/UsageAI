@@ -5,6 +5,7 @@ A small, private command-line tool that reads your local AI coding logs and writ
 ## What it does
 - **Now:** One figure per allowance for Claude, ChatGPT/Codex and Gemini/Antigravity: a real reading of the running session plus the estimated use since, with reset time and run-out pace. Without a reading, an estimate marked rough. Warns at 60% and 80%.
 - **What fits now (`plan`):** For each provider, how much of the session and week is left, how many more jobs of each model usually fit before 90% of a session (less what running jobs may still use), whether the week is the tighter limit, and which allowance to use first because it resets soon with much unused. Models need 3 finished jobs and use in the last 14 days.
+- **Check a message (`check`):** Before sending a message to an AI agent, checks what kind of opening it is (compared with your own Claude logs when you have enough chats; comparison, not proof), flags common token-wasting gaps (open-ended wording, missing file/folder/project, missing finish line on larger requests, several unrelated jobs in one message, or a long pasted block), shows which models fit your allowance left now and the cheapest with enough finished jobs (cost only, not quality), and gives a short ready-to-fill draft only when something is missing. The message is never saved, logged, cached, or sent anywhere.
 - **Which actions use the most:** Splits Claude use by action (reading files, writing code, thinking, starting text, Git, tests, images and so on), charging each one for the text it added and for every later step that read it again. Also compares chats by how the first request was written (short and specific, open-ended, or a full brief). Claude logs only.
 - **Do this to use less:** Advice from those measurements, largest share first. Also flags chats over 200k tokens used in the last 3 hours, long chats taken up again after the cache ran out (how often, estimated extra cost), and the share of use in subagents (Claude logs only).
 - **Cost per finished job:** For each job with a merged PR of its own or marked useful, the estimated share of a session as a range, with medians per project and model. Orchestration threads are shown apart; jobs without a result are listed as such.
@@ -60,6 +61,11 @@ python -m usagenotes
 
 # What fits in the allowance that is left, what uses the most, and what to ask for (about 2 seconds)
 python -m usagenotes plan
+
+# Check a draft message before sending it (offline; message is never saved)
+python -m usagenotes check "In src/app.py, fix the empty input bug. Done when unit tests pass."
+python -m usagenotes check --file draft.txt
+Get-Content draft.txt -Raw | python -m usagenotes check -
 
 # Also open the report in your browser
 python -m usagenotes --open

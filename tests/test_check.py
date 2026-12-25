@@ -1,0 +1,360 @@
+"""Tests for `python -m usagenotes check` (made-up data only)."""
+
+import contextlib
+import io
+import json
+import subprocess
+import tempfile
+import time
+import unittest
+from pathlib import Path
+from unittest import mock
+
+from usagenotes.__main__ import main
+from usagenotes.check import (
+    MAX_LINES,
+    check_main,
+    check_message,
+    find_long_paste,
+    find_multi_job,
+    find_open_words,
+    has_file_or_project,
+    has_finish_line,
+    is_question,
+    opening_line,
+    safe_write,
+)
+
+NOW = 1_800_000_000.0
+
+
+def sample_actions(open_chats=10, short_chats=12, brief_chats=9, open_units=9.0, short_units=3.0, brief_units=6.0):
+    openings = []
+    for key, label, n, units, steps in (
+        ("open", "short and open-ended", open_chats, open_units, 18),
+        ("short", "short and specific", short_chats, short_units, 6),
+        ("brief", "a full brief", brief_chats, brief_units, 12),
+    ):
+        if n >= 8:
+            openings.append({
+                "opening": key,
+                "label": label,
+                "chats": n,
+                "median_units": units,
+                "median_steps": steps,
+                "share_pct": 33.3,
+            })
+    return {"available": True, "days": 30, "steps": 500, "rows": [], "openings": openings}
+
+
+def sample_plan(models=None, room_pct=50.0, unknown=False):
+    if models is None:
+        models = [
+            {"name": "mini-fast", "few": 8, "many": 16, "low": 3.0, "high": 6.0, "jobs": 7},
+            {"name": "big-pro", "few": 2, "many": 4, "low": 12.0, "high": 20.0, "jobs": 4},
+        ]
+    return [{
+        "provider": "claude",
+        "label": "Claude",
+        "used_pct": 40.0,
+        "room_pct": room_pct,
+        "limit": "session",
+        "unknown": unknown,
+        "models": models,
+    }]
+
+
+class _NarrowStream:
+    """Mimics a Windows cp1252 console stream that crashes on emoji."""
+
+    encoding = "cp1252"
+
+    def __init__(self):
+        self.buf = io.StringIO()
+
+    def write(self, s):
+        s.encode(self.encoding)  # raises UnicodeEncodeError if caller did not sanitize
+        self.buf.write(s)
+
+    def getvalue(self):
+        return self.buf.getvalue()
+
+
+class CheckLogicTests(unittest.TestCase):
+    def test_good_message_gets_nothing_to_change_and_no_draft(self):
+        msg = "In src/billing.py, round totals to cents in calc_total. Done when python -m unittest tests/test_billing.py passes."
+        res = check_message(msg, sample_actions(), sample_plan())
+        text = "\n".join(res["lines"])
+        self.assertEqual(res["issue_keys"], [])
+        self.assertIn("Nothing to change", text)
+        self.assertNotIn("Draft (", text)
+        self.assertIn("Claude mini-fast", text)
+        self.assertIn("cost only, not quality", text)
+        self.assertIn("comparison, not proof", text)
+        self.assertLessEqual(len(res["lines"]), MAX_LINES)
+
+    def test_vague_message_flags_open_words_file_and_finish(self):
+        res = check_message("Please continue and improve the app.", sample_actions(), sample_plan())
+        text = "\n".join(res["lines"])
+        self.assertEqual(set(res["issue_keys"]), {"open_words", "no_file", "no_finish"})
+        self.assertIn('"continue"', text)
+        self.assertIn('"improve"', text)
+        self.assertIn("3.0x short specific ones", text)
+        self.assertIn("10 vs 12 chats", text)
+        self.assertIn("comparison, not proof", text)
+        self.assertIn("Draft (fill in the blanks):", text)
+        self.assertIn("Files: ...", text)
+        self.assertIn("Done when: ...", text)
+        self.assertLessEqual(len(res["lines"]), MAX_LINES)
+
+    def test_plain_question_and_small_request_avoid_false_alarms(self):
+        for msg in (
+            "How does the retry loop work?",
+            "Does src/cache.py break anything when the folder is empty?",
+            "Fix the typo in README.md.",
+            "Rename old_var to new_var in src/parser.py.",
+        ):
+            res = check_message(msg, sample_actions(), sample_plan())
+            self.assertEqual(res["issue_keys"], [], f"unexpected flags for {msg!r}: {res['changes']}")
+            self.assertIn("Nothing to change", "\n".join(res["lines"]))
+
+    def test_multi_job_detection_and_single_job_with_test(self):
+        multi_list = "1. Fix login timeout in auth.py\n2. Add CSV export to report.py\n3. Update docs/setup.md"
+        self.assertEqual(find_multi_job(multi_list), 3)
+        res = check_message(multi_list, sample_actions(), sample_plan())
+        self.assertIn("multi_job", res["issue_keys"])
+        self.assertIn("One job: ...", "\n".join(res["lines"]))
+
+        inline_num = "1. Fix auth.py 2. Add export in report.py"
+        self.assertEqual(find_multi_job(inline_num), 2)
+
+        clauses = "Fix the crash in parser.py, also add dark mode to styles.css, and rewrite docs/guide.md."
+        self.assertGreaterEqual(find_multi_job(clauses), 2)
+
+        # Single job plus tests/constraints should NOT trigger multi_job.
+        one_job = "Fix the crash in parser.py and add a unit test for it.\n- keep it offline\n- run tests"
+        self.assertEqual(find_multi_job(one_job), 0)
+
+    def test_long_paste_estimates_tokens_and_ignores_code_keywords(self):
+        code = "def step():\n    continue\n" * 400
+        msg = f"Look at this error in src/worker.py.\n```python\n{code}```\nDone when it returns 0."
+        paste = find_long_paste(msg)
+        self.assertIsNotNone(paste)
+        self.assertTrue(paste["fenced"])
+        res = check_message(msg, sample_actions(), sample_plan())
+        text = "\n".join(res["lines"])
+        self.assertIn("long_paste", res["issue_keys"])
+        self.assertNotIn("open_words", res["issue_keys"])  # "continue" was inside pasted code
+        self.assertIn("tokens", text)
+        self.assertIn("file path and line range", text)
+        self.assertNotIn("def step():\n    continue\n" * 10, text)
+        self.assertLessEqual(len(res["lines"]), MAX_LINES)
+
+    def test_all_issues_at_once_stays_within_line_limit(self):
+        code = "x = 1\n" * 600
+        msg = (
+            "1. Continue the cleanup\n"
+            "2. Improve everything\n"
+            f"```\n{code}```"
+        )
+        res = check_message(msg, sample_actions(), sample_plan())
+        self.assertLessEqual(len(res["lines"]), MAX_LINES)
+        self.assertIn("long_paste", res["issue_keys"])
+        self.assertIn("open_words", res["issue_keys"])
+
+    def test_opening_line_not_enough_chats_and_no_logs(self):
+        no_logs = opening_line("open", {"available": False, "openings": []})
+        self.assertIn("not enough chats yet", no_logs.lower())
+        self.assertIn("comparison, not proof", no_logs)
+
+        too_few = opening_line("open", sample_actions(open_chats=5, short_chats=5))
+        self.assertIn("not enough chats yet", too_few.lower())
+        self.assertIn("comparison, not proof", too_few)
+
+        one_side = opening_line("brief", sample_actions(brief_chats=9, short_chats=4))
+        self.assertIn("9 chats", one_side)
+        self.assertIn("not enough chats yet", one_side.lower())
+        self.assertIn("comparison, not proof", one_side)
+
+        # Guards even if caller passes a group below MIN_CHATS.
+        tiny = opening_line("open", {"available": True, "openings": [{"opening": "open", "chats": 2, "median_units": 9, "median_steps": 5}]})
+        self.assertIn("not enough chats yet", tiny.lower())
+
+    def test_model_lines_empty_tight_and_no_jobs(self):
+        no_reading = check_message("Fix typo in README.md.", sample_actions(), [])
+        self.assertIn("no usage reading yet", "\n".join(no_reading["lines"]).lower())
+
+        no_models = check_message("Fix typo in README.md.", sample_actions(), sample_plan(models=[]))
+        self.assertIn("no model has enough finished jobs yet", "\n".join(no_models["lines"]).lower())
+        self.assertIn("not quality", "\n".join(no_models["lines"]).lower())
+
+        tight = check_message("Fix typo in README.md.", sample_actions(), sample_plan(room_pct=0.0))
+        text = "\n".join(tight["lines"])
+        self.assertIn("Fits now: none", text)
+        self.assertIn("Cheapest with enough jobs: Claude mini-fast", text)
+
+        unknown = check_message("Fix typo in README.md.", sample_actions(), sample_plan(unknown=True))
+        self.assertIn("Fits now: none", "\n".join(unknown["lines"]))
+
+    def test_helpers_edge_cases(self):
+        self.assertFalse(has_file_or_project("Choose yes/no or and/or at https://example.com/a/b"))
+        self.assertTrue(has_file_or_project("Fix the bug in DemoApp", known_projects={"DemoApp"}))
+        self.assertTrue(has_file_or_project("Check src/app/main.py line 10"))
+        self.assertTrue(has_file_or_project("In the DemoRepo repo, fix timeout"))
+        self.assertFalse(has_file_or_project("In the repo, fix timeout"))
+        self.assertTrue(is_question("What does parse_row do?"))
+        self.assertFalse(is_question("Why does a.py fail? Fix it and add logging."))
+        self.assertTrue(has_finish_line("Done when all unit tests pass."))
+        self.assertEqual(find_open_words("Does it break anything?", question=True), [])
+        self.assertEqual(find_open_words("Improve everything and continue.", question=False), ["improve", "everything", "continue"])
+
+    def test_very_long_200k_text_is_fast(self):
+        cases = [
+            "lorem ipsum dolor sit amet " * 8000,
+            "what " * 40_000,
+            "1. item " * 25_000,
+            "a/" * 100_000,
+            "```" * 10_000 + "x" * 170_000,
+        ]
+        for idx, msg in enumerate(cases):
+            self.assertGreaterEqual(len(msg), 200_000)
+            t0 = time.perf_counter()
+            res = check_message(msg, sample_actions(), sample_plan())
+            elapsed = time.perf_counter() - t0
+            self.assertLess(elapsed, 2.0, f"case {idx} took {elapsed:.2f}s")
+            self.assertLessEqual(len(res["lines"]), MAX_LINES)
+
+
+class CheckCliTests(unittest.TestCase):
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.root = Path(tmp.name)
+        self.data = self.root / "data"
+
+    def _base_args(self, *extra):
+        args = ["check", "--data-dir", str(self.data), "--now", str(NOW)]
+        for name in ("claude", "codex", "t3", "gemini"):
+            args += [f"--{name}-dir", str(self.root / name / "missing")]
+        return [*args, *extra]
+
+    def _run(self, *extra, stdin_text=None):
+        out, err = io.StringIO(), io.StringIO()
+        fake_in = io.TextIOWrapper(io.BytesIO((stdin_text or "").encode("utf-8")), encoding="utf-8")
+        with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err), mock.patch("sys.stdin", fake_in):
+            code = main(self._base_args(*extra))
+        return code, out.getvalue(), err.getvalue()
+
+    def test_empty_and_whitespace_only(self):
+        for msg in ("", "   \n\t  "):
+            code, out, err = self._run(msg)
+            self.assertEqual(code, 0)
+            self.assertIn("empty", out.lower())
+            self.assertEqual(err, "")
+
+    def test_no_logs_and_no_reading(self):
+        code, out, err = self._run("Fix typo in README.md.")
+        self.assertEqual(code, 0)
+        self.assertEqual(err, "")
+        self.assertIn("not enough chats yet", out.lower())
+        self.assertIn("no usage reading yet", out.lower())
+        self.assertIn("Nothing to change", out)
+
+    def test_leading_dash_text(self):
+        for args in (("- fix the bug in src/app.py",), ("--", "--weird start in src/app.py")):
+            code, out, err = self._run(*args)
+            self.assertEqual(code, 0, err)
+            self.assertIn("Nothing to change", out)
+
+    def test_file_input_missing_and_non_utf8(self):
+        good = self.root / "msg.txt"
+        good.write_text("Fix the typo in README.md.\n", encoding="utf-8")
+        code, out, err = self._run("--file", str(good))
+        self.assertEqual(code, 0, err)
+        self.assertIn("Nothing to change", out)
+
+        code, out, err = self._run("--file", str(self.root / "missing.txt"))
+        self.assertEqual(code, 2)
+        self.assertIn("Could not read", err)
+
+        bad = self.root / "bad.txt"
+        bad.write_bytes(b"\xff\xfe\x00\x00invalid")
+        code, out, err = self._run("--file", str(bad))
+        self.assertEqual(code, 2)
+        self.assertIn("UTF-8", err)
+
+        code, out, err = self._run("--file", str(good), "extra text")
+        self.assertEqual(code, 2)
+        self.assertIn("not both", err)
+
+    def test_stdin_utf8_with_emoji_and_non_english(self):
+        msg = "Fix the typo in café.md 🚀 日本語"
+        code, out, err = self._run("-", stdin_text=msg)
+        self.assertEqual(code, 0, err)
+        self.assertIn("Nothing to change", out)
+
+    def test_emoji_and_non_english_on_cp1252_console(self):
+        msg = "Improve 🚀 café 日本語"
+        res = check_message(msg, sample_actions(), sample_plan())
+        narrow = _NarrowStream()
+        safe_write(narrow, "\n".join(res["lines"]))
+        self.assertIn("Improve", narrow.getvalue())
+
+        # Also through check_main with a narrow stdout mock.
+        narrow2 = _NarrowStream()
+        args = self._base_args(msg)[1:]  # drop leading "check"
+        with contextlib.redirect_stdout(narrow2), contextlib.redirect_stderr(io.StringIO()):
+            code = check_main(args, self.data)
+        self.assertEqual(code, 0)
+        self.assertIn("Opening:", narrow2.getvalue())
+
+    def test_privacy_message_is_never_saved_or_sent(self):
+        sentinel = "PRIVATE_SENTINEL_TOKEN_987654_DO_NOT_SAVE"
+        msg = f"Continue and improve {sentinel}"
+        with mock.patch.object(subprocess, "run", side_effect=AssertionError("must not run external commands")):
+            code, out, err = self._run(msg)
+        self.assertEqual(code, 0, err)
+        self.assertIn(sentinel, out)  # echoed in stdout draft only
+        # Check every file created under self.root.
+        for path in self.root.rglob("*"):
+            if path.is_file():
+                content = path.read_text(encoding="utf-8", errors="replace")
+                self.assertNotIn(sentinel, content, f"message leaked into {path}")
+        # Must not write report.html, jobs.jsonl, or notes.md.
+        for name in ("report.html", "jobs.jsonl", "notes.md"):
+            self.assertFalse((self.data / name).exists(), f"{name} should not be written by check")
+
+    def test_stop_at_validation(self):
+        with self.assertRaises(SystemExit):
+            self._run("--stop-at", "0", "Fix typo in README.md.")
+
+    def test_missing_args_and_multiple_args(self):
+        code, _, err = self._run()
+        self.assertEqual(code, 2)
+        self.assertIn("Give a message", err)
+
+        code, _, err = self._run("one", "two")
+        self.assertEqual(code, 2)
+        self.assertIn("quotes", err)
+
+    def test_non_utf8_stdin(self):
+        bad_stdin = io.TextIOWrapper(io.BytesIO(b"\xff\xfe"), encoding="latin-1")
+        out, err = io.StringIO(), io.StringIO()
+        with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err), mock.patch("sys.stdin", bad_stdin):
+            code = main(self._base_args("-"))
+        self.assertEqual(code, 2)
+        self.assertIn("UTF-8", err.getvalue())
+
+    def test_cli_with_real_json_reading(self):
+        self.data.mkdir(parents=True, exist_ok=True)
+        (self.data / "readings.jsonl").write_text(
+            json.dumps({"provider": "claude", "at": NOW - 60, "source": "manual", "session_left": 60, "session_resets_at": NOW + 3600}) + "\n",
+            encoding="utf-8",
+        )
+        code, out, err = self._run("Fix typo in README.md.")
+        self.assertEqual(code, 0, err)
+        self.assertIn("no model has enough finished jobs yet", out.lower())
+
+
+if __name__ == "__main__":
+    unittest.main()

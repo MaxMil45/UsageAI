@@ -225,6 +225,11 @@ def main(argv: list[str] | None = None) -> int:
     if argv and argv[0] == "review":
         return review_main(argv[1:], DEFAULT_ROOT / "data", time.time())
 
+    # `python -m usagenotes check "message"` checks a draft before sending it.
+    if argv and argv[0] == "check":
+        from .check import check_main
+        return check_main(argv[1:], DEFAULT_ROOT / "data")
+
     # `python -m usagenotes plan` shows what fits in the allowance that is left.
     plan_only = bool(argv) and argv[0] == "plan"
     if plan_only:
