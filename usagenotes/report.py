@@ -338,6 +338,7 @@ def render_html(snapshot: dict[str, Any], notes_stats: dict[str, int] | None = N
                 f"<p class='sub'>{_esc(provider)}: too few chats ({data.get('chats', 0)} in {data['days']} days; "
                 f"need at least {ACTION_MIN_CHATS}) to break down actions.</p></section>"
             )
+        section_id = "actions" if provider == "Claude" else "gemini-actions"
         a_rows = "".join(
             f"<tr><td>{_esc(r['action'])}</td><td class='num'>{r['share_pct']:.1f}%{_mini_bar(r['share_pct'])}</td>"
             f"<td class='num'>{format(r['times'], ',') if r['times'] else ''}</td>"
@@ -350,7 +351,7 @@ def render_html(snapshot: dict[str, Any], notes_stats: dict[str, int] | None = N
             for o in data["openings"]
         )
         return (
-            f"<section{' id=\"actions\"' if provider == 'Claude' else ' id=\"gemini-actions\"'}><h2>{_esc(heading)}</h2>"
+            f"<section id='{section_id}'><h2>{_esc(heading)}</h2>"
             f"<p class='sub'>{_esc(sub)}</p>"
             f"<div class='table-wrap'><table><thead><tr><th>Action</th><th class='num'>{_esc(share_col)}</th><th class='num'>Times</th>"
             f"<th class='num'>Tokens each</th></tr></thead><tbody>{a_rows}</tbody></table></div>"
