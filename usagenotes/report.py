@@ -241,7 +241,7 @@ def render_html(snapshot: dict[str, Any], notes_stats: dict[str, int] | None = N
         tiles.append(
             f"<div class='tile'>"
             f"<div><strong>Gemini tokens</strong></div>"
-            f"<p class='sub'>The percentage is not saved in the files this tool reads; T3 Code\'s usage page shows it.</p>"
+            f"<p class='sub'>No percentage was found. T3 Code\'s usage page shows it; you can enter it as a reading.</p>"
             f"<p>Last 5h: <strong>{_fmt_toks(t5.get('input', 0) + t5.get('output', 0))}</strong> in/out, {_fmt_toks(t5.get('cache_read', 0))} cached.</p>"
             f"<p class='sub'>Last {days}d: {_fmt_toks(tp.get('input', 0) + tp.get('output', 0))} in/out, {_fmt_toks(tp.get('cache_read', 0))} cached{cost_txt}.</p>"
             f"</div>"

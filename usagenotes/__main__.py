@@ -26,6 +26,7 @@ from .readings import (
     record_readings,
     sync_claude,
     sync_gemini,
+    sync_t3,
 )
 from .report import write_report
 from .reviews import load_reviews, review_lines, review_main, summarize
@@ -247,9 +248,14 @@ def main(argv: list[str] | None = None) -> int:
     gemini_data = load_antigravity_data(args.t3_dir, now, lookback_days=args.days)
     t3_meta = load_t3_metadata(args.t3_dir)
     save_cache(cache_path, cache)
-    claude_data["readings"] = sync_claude(args.data_dir, claude_data)
-    codex_data["readings"] = record_readings(args.data_dir, "codex", [], codex_steps(codex_data))
-    gemini_data["readings"] = sync_gemini(args.data_dir, args.gemini_dir, gemini_data, now)
+    sync_claude(args.data_dir, claude_data)
+    sync_gemini(args.data_dir, args.gemini_dir, gemini_data, now)
+    for provider, data, steps_of in (
+        ("claude", claude_data, claude_steps),
+        ("codex", codex_data, codex_steps),
+        ("gemini", gemini_data, gemini_steps),
+    ):
+        data["readings"] = sync_t3(args.data_dir, args.t3_dir, provider, steps_of(data), now)
 
     merged_prs = load_merged_prs(
         data_dir=args.data_dir,
