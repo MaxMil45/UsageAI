@@ -12,7 +12,7 @@ from .reread import claude_weight
 BIG_CHAT = 200_000  # tokens in one chat: time to start a new one
 LONG_CHAT = 100_000  # a chat this large is costly to send again after a pause
 PAUSE = 60 * 60  # after about this long the cache has run out
-IN_USE = 24 * 60 * 60
+IN_USE = 3 * 60 * 60  # a chat quiet for longer is probably finished
 ONE_READING_SPREAD = 1.25  # a single reading still gets a range
 
 

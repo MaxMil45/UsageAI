@@ -94,6 +94,8 @@ class WarningTests(unittest.TestCase):
                 msg(NOW - 50, 2.0, is_subagent=True)]
         w = usage_warnings(msgs, [], NOW)
         self.assertEqual((w["big_chats"][0]["tokens"], w["restarts"], w["subagent_share"]), (250_000, 1, 50.0))
+        # Four hours later the chat is probably finished: no advice about it.
+        self.assertEqual(usage_warnings(msgs, [], NOW + 4 * 3600)["big_chats"], [])
         self.assertGreater(w["restart_extra_units"], 0)
         self.assertEqual(len(warning_lines(w)), 3)
 
