@@ -70,7 +70,7 @@ CLI_LIMITATIONS: dict[str, str] = {
         "exactly `python -m unittest`, with no added arguments (other commands are denied by `--permission-prompts none`, "
         "apart from the read-only ones such as `ls` that Claude Code always permits). "
         "Note: `--restricted` says code-running tools are re-enabled when named in `--tools`, and Claude Code "
-        "does not OS-sandbox the unittest process itself; live rule matching has not yet been run against a real model. "
+        "does not OS-sandbox the unittest process itself; one live check on 25 December 2026 blocked other programs, network access and files outside the folder. "
         "If `--allow-shell` is passed, unfiltered Bash is allowed and NOT OS-sandboxed. "
         "No built-in subscription-% stop flag exists; the runner checks local logs between runs, but these runs are "
         "not saved to the logs, so the % does not include them. Use `--max-runs` for a firm limit."
