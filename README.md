@@ -4,7 +4,9 @@ A small, private command-line tool that reads your local AI coding logs and writ
 
 ## What it does
 - **Now:** One figure per allowance for Claude, ChatGPT/Codex and Gemini/Antigravity: a real reading of the running session plus the estimated use since, with reset time and run-out pace. Without a reading, an estimate marked rough. Warns at 60% and 80%.
-- **Do this to use less:** Flags chats over 200k tokens used in the last 3 hours, long chats taken up again after the cache ran out (how often, estimated extra cost), and the share of use in subagents (Claude logs only).
+- **What fits now (`plan`):** For each provider, how much of the session and week is left, how many more jobs of each model usually fit before 90% of a session (less what running jobs may still use), whether the week is the tighter limit, and which allowance to use first because it resets soon with much unused. Models need 3 finished jobs and use in the last 14 days.
+- **Which actions use the most:** Splits Claude use by action (reading files, writing code, thinking, starting text, Git, tests, images and so on), charging each one for the text it added and for every later step that read it again. Also compares chats by how the first request was written (short and specific, open-ended, or a full brief). Claude logs only.
+- **Do this to use less:** Advice from those measurements, largest share first. Also flags chats over 200k tokens used in the last 3 hours, long chats taken up again after the cache ran out (how often, estimated extra cost), and the share of use in subagents (Claude logs only).
 - **Cost per finished job:** For each job with a merged PR of its own or marked useful, the estimated share of a session as a range, with medians per project and model. Orchestration threads are shown apart; jobs without a result are listed as such.
 - **Where it went:** Splits usage by project, thread, model, and kind of work (`building`, `reading`, `testing`, `chat history read again`, `other`). Project names come from the folders your tool calls actually used, your own PR links, T3 Code metadata, or `cwd` — never from temporary scratch folder ids.
 - **By model and effort:** Records one line per job in `data/jobs.jsonl` (provider, exact model id, effort, project, times, active duration, split token counts, turns, follow-ups, outcome) and shows medians by model and effort. New model names work without changing code. Models got different jobs, so the table is not a fair test.
@@ -25,12 +27,14 @@ All reads are strictly read-only:
 It never opens sign-in files, tokens, `.env`, credential stores, or `server-owner.sqlite`.
 
 ## Privacy and network use
-- Everything stays on your computer in `data/` (gitignored): cache, notes, job records, marks, and `report.html`.
+- Everything stays on your computer in `data/` (gitignored): caches, notes, job records, marks, and `report.html`.
 - Whole prompts are never stored; secrets, emails, URLs, file paths, UUIDs, and long numbers are stripped before counting words.
 - Nothing is sent anywhere except optional **read-only** GitHub queries through your local `gh` CLI (`--no-gh` turns that off and keeps your last saved GitHub result with its date).
 
 ## What is an estimate
 - **Claude 5-hour percentage:** Without a reading this is a rough range from token weights against your earlier limit hits, and it can be far off. It leaves out claude.ai web and desktop chats.
+- **Cost per action:** The logs give tokens per step, not per action, so each step is split by the length of the text that arrived. The parts add up to the logged use, but a single share can be a few points off. Shares in the advice overlap; do not add them up.
+- **Plan:** The week's size is worked out from two readings in the same week; without them, or when jobs vary a lot, the count is wide or left out.
 - **Job costs:** Calibrated from your readings; with few readings the ranges are wide or uncertain, Gemini's most of all.
 - **Gemini/Antigravity:** Its own logs hold no percentage. Without a reading or a logged limit hit, only token counts (and T3 Code's cached API-equivalent cost estimate) are shown.
 
@@ -53,6 +57,9 @@ Requires Python 3.10+ (standard library only; no `pip install` needed).
 ```powershell
 # Run, print a short summary, update notes, and write data/report.html
 python -m usagenotes
+
+# What fits in the allowance that is left, what uses the most, and what to ask for (about 2 seconds)
+python -m usagenotes plan
 
 # Also open the report in your browser
 python -m usagenotes --open

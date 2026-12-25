@@ -11,12 +11,14 @@ import webbrowser
 from pathlib import Path
 from typing import Any
 
+from .actions import action_lines, advice, load_actions
 from .analyze import build_snapshot, exportable_job_record
 from .cache import atomic_write_json, atomic_write_text, load_cache, save_cache
 from .gh_prs import load_merged_prs
 from .insights import job_cost_lines, warning_lines
 from .notes import update_notes
 from .parsers import load_antigravity_data, load_claude_data, load_codex_data
+from .plan import STOP_AT, build_plan, plan_lines
 from .privacy import sanitize_label
 from .readings import (
     claude_steps,
@@ -80,6 +82,10 @@ def _print_summary(snapshot: dict[str, Any], report_path: Path, notes_stats: dic
 
     for line in warning_lines(snapshot["warnings"]):
         print(f"Do: {line}")
+    for line in advice(snapshot["actions"]):
+        print(f"Do: {line}")
+    for line in action_lines(snapshot["actions"]):
+        print(line)
     for line in job_cost_lines(snapshot["job_costs"]):
         print(line)
 
@@ -219,8 +225,13 @@ def main(argv: list[str] | None = None) -> int:
     if argv and argv[0] == "review":
         return review_main(argv[1:], DEFAULT_ROOT / "data", time.time())
 
+    # `python -m usagenotes plan` shows what fits in the allowance that is left.
+    plan_only = bool(argv) and argv[0] == "plan"
+    if plan_only:
+        argv = argv[1:]
+
     parser = argparse.ArgumentParser(
-        prog="python -m usagenotes",
+        prog="python -m usagenotes plan" if plan_only else "python -m usagenotes",
         description="Local AI allowance & token usage monitor (read-only, private).",
     )
     parser.add_argument("--days", type=int, default=30, help="Lookback window in days (default: 30)")
@@ -235,7 +246,14 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--t3-dir", type=Path, default=home / ".t3" / "userdata")
     parser.add_argument("--gemini-dir", type=Path, default=home / ".gemini" / "antigravity")
     parser.add_argument("--now", default=None, help=argparse.SUPPRESS)
+    if plan_only:
+        parser.add_argument("--stop-at", type=float, default=STOP_AT, metavar="PERCENT",
+                            help=f"Plan up to this much of a session (default: {STOP_AT:.0f})")
     args = parser.parse_args(argv)
+    if plan_only:
+        if not 0 < args.stop_at <= 100:
+            parser.error("--stop-at must be above 0 and at most 100")
+        args.no_gh = args.no_notes = True  # quick, and only the saved PR results
 
     t0 = time.perf_counter()
     now = _parse_now(args.now)
@@ -278,6 +296,17 @@ def main(argv: list[str] | None = None) -> int:
     )
 
     snapshot["reviews"] = summarize(load_reviews(args.data_dir))
+    snapshot["actions"] = load_actions(args.claude_dir, args.data_dir, now, args.days)
+    snapshot["plan"] = build_plan(
+        snapshot,
+        {
+            "claude": (claude_data["readings"], claude_steps(claude_data)),
+            "codex": (codex_data["readings"], codex_steps(codex_data)),
+            "gemini": (gemini_data["readings"], gemini_steps(gemini_data)),
+        },
+        now,
+        args.stop_at if plan_only else STOP_AT,
+    )
 
     # Write per-job records (data/jobs.jsonl) for future model comparisons.
     jobs_lines = [json.dumps(exportable_job_record(j), ensure_ascii=False) for j in snapshot["jobs"]]
@@ -296,6 +325,8 @@ def main(argv: list[str] | None = None) -> int:
         compact = dict(snapshot)
         compact["jobs"] = [{k: v for k, v in j.items() if k != "words"} for j in snapshot["jobs"]]
         print(json.dumps(compact, indent=2))
+    elif plan_only:
+        print("\n".join(plan_lines(snapshot, args.stop_at)))
     else:
         _print_summary(snapshot, report_path, notes_stats, elapsed)
 

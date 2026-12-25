@@ -6,7 +6,9 @@ import html
 from pathlib import Path
 from typing import Any
 
+from .actions import advice as action_advice
 from .insights import fmt_share, job_cost_lines, warning_lines
+from .plan import PACE, UNKNOWN, count_text
 
 from .cache import atomic_write_text
 
@@ -312,12 +314,63 @@ def render_html(snapshot: dict[str, Any], notes_stats: dict[str, int] | None = N
     )
 
     # --- Sections: warnings and job cost ---
-    advice = warning_lines(snapshot["warnings"]) if snapshot.get("warnings") else []
+    actions = snapshot.get("actions") or {}
+    advice = (warning_lines(snapshot["warnings"]) if snapshot.get("warnings") else []) + action_advice(actions)
     warnings_html = (
         "<ul>" + "".join(f"<li>{_esc(line)}</li>" for line in advice) + "</ul>"
         if advice
         else "<p class='sub'>Nothing to change right now.</p>"
     ) + "<p class='sub'>From Claude logs only. Extra costs are estimates.</p>"
+
+    # --- Section: which actions cost most ---
+    actions_html = ""
+    if actions.get("available"):
+        a_rows = "".join(
+            f"<tr><td>{_esc(r['action'])}</td><td class='num'>{r['share_pct']:.1f}%{_mini_bar(r['share_pct'])}</td>"
+            f"<td class='num'>{format(r['times'], ',') if r['times'] else ''}</td>"
+            f"<td class='num'>{format(r['tokens_each'], ',') if r['tokens_each'] else ''}</td></tr>"
+            for r in actions["rows"]
+        )
+        o_rows = "".join(
+            f"<tr><td>{_esc(o['label'])}</td><td class='num'>{o['chats']}</td><td class='num'>{o['median_steps']}</td>"
+            f"<td class='num'>{o['median_units']:.2f} u</td><td class='num'>{o['share_pct']:.0f}%</td></tr>"
+            for o in actions["openings"]
+        )
+        actions_html = (
+            "<section id='actions'><h2>Which actions use the most</h2>"
+            f"<p class='sub'>Claude logs only, last {actions['days']} days, {actions['steps']:,} steps. Each share counts the text "
+            "when it arrived and every time the chat read it again. Estimates.</p>"
+            "<div class='table-wrap'><table><thead><tr><th>Action</th><th class='num'>Share of Claude use</th><th class='num'>Times</th>"
+            f"<th class='num'>Tokens each</th></tr></thead><tbody>{a_rows}</tbody></table></div>"
+            + (
+                "<h3>How the first request was written</h3><p class='sub'>Open-ended means words such as continue, next step, improve "
+                "or everything. The jobs differ too, so this is not proof.</p>"
+                "<div class='table-wrap'><table><thead><tr><th>First request</th><th class='num'>Chats</th><th class='num'>Median steps</th>"
+                f"<th class='num'>Median cost</th><th class='num'>Share</th></tr></thead><tbody>{o_rows}</tbody></table></div>"
+                if o_rows else ""
+            )
+            + "</section>"
+        )
+
+    # --- Section: what fits now ---
+    plan_html = "".join(
+        f"<h3>{_esc(p['label'])}</h3><p>"
+        + (
+            f"Start nothing here: the {p['limit']} limit is too close."
+            if p["room_pct"] <= 0
+            else UNKNOWN if p["unknown"]
+            else f"Room for about {p['room_pct']:.0f}% of a session"
+            + (", held back by the week." if p["limit"] == "week" else ".")
+        )
+        + (f" Week: {PACE[p['week_pace']]}." if p["week_pace"] else "")
+        + (" Use this one first, its session resets soon." if p["use_first"] else "")
+        + "</p>"
+        + (
+            "<ul class='compact'>" + "".join(f"<li>{_esc(m['name'])}: {count_text(m)} ({_esc(fmt_share(m['low'], m['high']))} each)</li>" for m in p["models"]) + "</ul>"
+            if p["models"] and p["room_pct"] > 0 else ""
+        )
+        for p in snapshot.get("plan") or []
+    ) or "<p class='sub'>No usage reading yet.</p>"
 
     jc = snapshot.get("job_costs") or {"rows": [], "with_result": 0, "without_result": 0, "running": 0, "uncalibrated": [],
                                       "by_model": [], "by_project": [], "orchestration": []}
@@ -611,6 +664,12 @@ def render_html(snapshot: dict[str, Any], notes_stats: dict[str, int] | None = N
   <p class="sub">Warnings show at <strong>60%</strong> (heads up) and <strong>80%</strong> (near limit). Claude units match <code>usage.py</code> list-price weights.</p>
 </section>
 
+<section id="plan">
+  <h2>What fits now</h2>
+  {plan_html}
+  <p class="sub">Estimates from your readings and past finished jobs.</p>
+</section>
+
 <section id="advice">
   <h2>Do this to use less</h2>
   {warnings_html}
@@ -620,6 +679,8 @@ def render_html(snapshot: dict[str, Any], notes_stats: dict[str, int] | None = N
   <h2>Cost per finished job</h2>
   {costs_html}
 </section>
+
+{actions_html}
 
 {reviews_html}
 
