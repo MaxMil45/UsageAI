@@ -11,6 +11,7 @@ A small, private command-line tool that reads your local AI coding logs and writ
 - **Re-reading and shortening:** Shows, for each provider where logs allow it, share of estimated cost by token type (new input, cache read, 5-minute and 1-hour cache write when logged, output) with the exact ratios used; re-reading by chat size at each step (under 100k, 100k to 200k, 200k to 400k, over 400k); median starting text size and its share of re-reading; top 10 chats by re-reading; and a "what if" range for shortening chats at 150k, 200k, and 300k including the cost of making and re-reading summaries.
 - **Fair model test (`compare`):** Runs 20 small coding tasks (invented code, hidden checks kept outside the temp folder) through installed CLI tools. `--dry-run` is the default and prints the smallest difference the set can detect; real runs need `--run`, mix model order, default to 1 repeat, stop at 60% allowance and record refusal/timeout/crash separately. Models are compared task by task, failed runs count in cost per solved task, and task-set and CLI versions are never mixed.
 - **What came out:** Lists merged PR counts per project beside usage using read-only `gh` queries on your own repositories. Ties a PR to an individual job only when linked directly to that job or thread (not merely merged in the same project). A merged PR is not the same as value; mark jobs `useful` or `not-useful` from the command line.
+- **Reviews (`review`):** Records what was wrong with a finished change, who found it, and whether it was seen working. A kind of fault that comes up in two or more changes becomes a line to ask for in the next brief.
 - **Words in requests:** Compares request words against similar jobs (same project, model, and thread length), dropping project names (read at runtime from your data), file names, numbers, and boilerplate words. Hides words in fewer than 8 jobs and hides weak results. Correlations never prove a cause.
 - **Notes:** Writes dated plain-English entries for finished jobs in `data/notes.md`. Lessons appear only when backed by specific numbers. Entries you edit are never overwritten.
 
@@ -60,6 +61,12 @@ python -m usagenotes --no-gh
 # Mark a job as useful or not useful
 python -m usagenotes mark <job_id> useful
 python -m usagenotes mark <job_id> not-useful --note "short reason"
+
+# Record how good a change was; run it again to add a fault found later
+python -m usagenotes review MyRepo#12 --model "Model A" --result merged --seen --fault "edge-case:review:empty list crashed"
+
+# Show the lessons so far
+python -m usagenotes review
 
 # Plan a fair model comparison (dry-run is the default; starts nothing)
 python -m usagenotes compare --models brand-new-model,other-model

@@ -28,6 +28,7 @@ from .readings import (
     sync_gemini,
 )
 from .report import write_report
+from .reviews import load_reviews, review_lines, review_main, summarize
 from .t3_db import load_t3_metadata
 
 DEFAULT_ROOT = Path(__file__).resolve().parent.parent
@@ -80,6 +81,10 @@ def _print_summary(snapshot: dict[str, Any], report_path: Path, notes_stats: dic
         print(f"Do: {line}")
     for line in job_cost_lines(snapshot["job_costs"]):
         print(line)
+
+    if snapshot["reviews"]["jobs"]:
+        for line in review_lines(snapshot["reviews"]):
+            print(line)
 
     g = now_info["gemini"]
     if g["available"]:
@@ -209,6 +214,10 @@ def main(argv: list[str] | None = None) -> int:
     if argv and argv[0] == "reading":
         return _reading_main(argv[1:])
 
+    # `python -m usagenotes review MyRepo#12 --model NAME --fault wording:review:"unclear"`
+    if argv and argv[0] == "review":
+        return review_main(argv[1:], DEFAULT_ROOT / "data", time.time())
+
     parser = argparse.ArgumentParser(
         prog="python -m usagenotes",
         description="Local AI allowance & token usage monitor (read-only, private).",
@@ -261,6 +270,8 @@ def main(argv: list[str] | None = None) -> int:
         lookback_days=args.days,
         t3_meta=t3_meta,
     )
+
+    snapshot["reviews"] = summarize(load_reviews(args.data_dir))
 
     # Write per-job records (data/jobs.jsonl) for future model comparisons.
     jobs_lines = [json.dumps(exportable_job_record(j), ensure_ascii=False) for j in snapshot["jobs"]]
