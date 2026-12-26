@@ -16,6 +16,7 @@ from .accuracy import PROVIDERS, codex_checks, recorded_line
 from .actions import action_lines, advice, load_actions, load_gemini_actions
 from .analyze import build_snapshot, exportable_job_record
 from .cache import atomic_write_json, atomic_write_text, load_cache, save_cache
+from .forecast import build_forecast_report, forecast_main, record_forecasts
 from .gh_prs import load_merged_prs
 from .insights import job_cost_lines, warning_lines
 from .notes import update_notes
@@ -262,6 +263,11 @@ def load_snapshot(
     snapshot["actions"] = load_actions(args.claude_dir, args.data_dir, now, args.days)
     snapshot["gemini_actions"] = load_gemini_actions(args.gemini_dir, args.t3_dir, args.data_dir, now, args.days)
     provider_notes = load_provider_notes(args.data_dir)
+    readings_by_prov = {
+        "claude": claude_data["readings"],
+        "codex": codex_data["readings"],
+        "gemini": gemini_data["readings"],
+    }
     snapshot["plan"] = build_plan(
         snapshot,
         {
@@ -275,6 +281,7 @@ def load_snapshot(
         history={key: [r for r in archive if r.get("provider") == key] for key in PROVIDERS},
         cap_stop=cap_stop,
     )
+    snapshot["_readings_by_prov"] = readings_by_prov
     return snapshot, merged_prs
 
 
@@ -316,6 +323,10 @@ def main(argv: list[str] | None = None) -> int:
     if argv and argv[0] == "check":
         from .check import check_main
         return check_main(argv[1:], DEFAULT_ROOT / "data")
+
+    # `python -m usagenotes forecast` predicts next-job token use, efficiency, and track record.
+    if argv and argv[0] == "forecast":
+        return forecast_main(argv[1:], DEFAULT_ROOT / "data")
 
     # `python -m usagenotes plan` shows what fits in the allowance that is left.
     plan_only = bool(argv) and argv[0] == "plan"
@@ -362,6 +373,18 @@ def main(argv: list[str] | None = None) -> int:
     # Write per-job records (data/jobs.jsonl) for future model comparisons.
     jobs_lines = [json.dumps(exportable_job_record(j), ensure_ascii=False) for j in snapshot["jobs"]]
     atomic_write_text(args.data_dir / "jobs.jsonl", ("\n".join(jobs_lines) + "\n") if jobs_lines else "")
+
+    readings_by_prov = snapshot.pop("_readings_by_prov", {})
+    record_forecasts(args.data_dir, snapshot["jobs"], readings_by_prov, now)
+    reviews_raw = load_reviews(args.data_dir)
+    snapshot["forecast"] = build_forecast_report(
+        snapshot["jobs"],
+        readings_by_prov,
+        snapshot["plan"],
+        reviews_raw,
+        args.data_dir,
+        now,
+    )
 
     notes_stats = (
         None

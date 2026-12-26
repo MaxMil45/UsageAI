@@ -321,6 +321,41 @@ def _left(row: dict[str, Any], medians: dict[tuple[str, str], dict[str, Any]]) -
     return max(0.0, usual["low"] - done[1]), max(0.0, usual["high"] - done[0])
 
 
+def _quantile(vals: list[float], p: float) -> float:
+    s = sorted(vals)
+    idx = (len(s) - 1) * p
+    lo = int(idx)
+    hi = min(lo + 1, len(s) - 1)
+    return s[lo] + (s[hi] - s[lo]) * (idx - lo)
+
+
+def _model_spread(m: dict[str, Any], shares: list[float]) -> tuple[float, float, float | None, bool]:
+    """Return (low, high, median, has_job_spread) for one model in plan.
+
+    Uses p10..p90 of finished non-Orchestration result jobs when available so
+    the range shows how much jobs really differ. Falls back to the median-job
+    calibration range when older snapshot data lacks individual job shares.
+    """
+    pos = [s for s in shares if s > 0]
+    if len(pos) >= MIN_JOBS:
+        p10 = _quantile(pos, 0.1)
+        med = _quantile(pos, 0.5)
+        p90 = _quantile(pos, 0.9)
+        if p10 > 0 and p90 >= p10:
+            return p10, p90, med, True
+    return float(m["low"]), float(m["high"]), None, False
+
+
+def model_range_text(m: dict[str, Any]) -> str:
+    """Honest plain-English description of the range backing `count_text(m)`."""
+    if m.get("has_job_spread") and m.get("median") is not None:
+        return (
+            f"jobs vary {fmt_share(m['low'], m['high'])}, "
+            f"median {_fmt_pct(float(m['median']))}%, from {m['jobs']} jobs"
+        )
+    return f"median job {fmt_share(m['low'], m['high'])}, calibration range only, from {m['jobs']} jobs"
+
+
 def build_plan(
     snapshot: dict[str, Any],
     data: dict[str, tuple[list[dict[str, Any]], list[tuple[float, float]]]],
@@ -336,6 +371,19 @@ def build_plan(
     medians = {(r["provider"], r["name"]): r for r in costs["by_model"] if r["jobs"] >= MIN_JOBS}
     since = dt.datetime.fromtimestamp(now - RECENT_DAYS * 86400).strftime("%Y-%m-%d")
     recent = {(r["provider"], str(r["model"])) for r in costs["rows"] if str(r.get("date") or "") >= since}
+    raw_jobs = snapshot.get("jobs") or []
+    result_ids = {str(r.get("job_id") or "") for r in costs["rows"] if r.get("has_result") and r.get("job_id")}
+    job_shares_fallback: dict[tuple[str, str], list[float]] = {}
+    for r in costs["rows"]:
+        if (
+            r.get("finished")
+            and r.get("has_result")
+            and r.get("project") != "Orchestration"
+            and r.get("share")
+        ):
+            mid = 0.5 * (float(r["share"][0]) + float(r["share"][1]))
+            job_shares_fallback.setdefault((str(r["provider"]), str(r.get("model"))), []).append(mid)
+    from .forecast import READING_SCALE, job_weighted_units
     out = []
     for key, job_key, label in PROVIDERS:
         state = snapshot["now"]["readings"].get(key)
@@ -352,13 +400,33 @@ def build_plan(
             eff_stop = stop_at
         used, week_left, week_reset = state["used_pct"], state["week_left"], state["week_resets_at"]
         per_session, per_week = units_per_pct(readings), week_units(readings, steps)
+        med_ratio = statistics.median(per_session) if per_session else None
+        prov_job_shares: dict[tuple[str, str], list[float]] = {}
+        if raw_jobs and med_ratio and med_ratio > 0:
+            scale = READING_SCALE.get(job_key, 1.0)
+            for j in raw_jobs:
+                if (
+                    str(j.get("provider") or "") != job_key
+                    or not j.get("finished")
+                    or j.get("project") == "Orchestration"
+                    or (result_ids and str(j.get("job_id") or "") not in result_ids)
+                ):
+                    continue
+                if not result_ids:
+                    mark = j.get("mark") or {}
+                    merged = (j.get("pr_states") or {}).get("merged") or 0
+                    if not (merged > 0 or (isinstance(mark, dict) and mark.get("verdict") == "useful")):
+                        continue
+                u = job_weighted_units(j)
+                if u is not None:
+                    prov_job_shares.setdefault((job_key, str(j.get("model"))), []).append((u * scale) / med_ratio)
         room, limit = max(0.0, eff_stop - used), "session"
         session_of_week = None
         if per_week:
             if week_left is not None:
                 week_left = max(0.0, week_left - _used(steps, state["week_at"], now) / per_week)
-            if per_session:
-                session_of_week = 100.0 * statistics.median(per_session) / per_week
+            if med_ratio:
+                session_of_week = 100.0 * med_ratio / per_week
         if week_left is not None:
             # Without a known ratio only an almost empty week can be judged.
             week_room = max(0.0, week_left - WEEK_KEEP)
@@ -370,16 +438,44 @@ def build_plan(
         if week_left is not None and week_reset and week_reset > now:
             time_left = 100.0 * min(1.0, (week_reset - now) / WEEK)
             pace = "tight" if week_left < 0.75 * time_left else "plenty" if week_left > 1.5 * time_left else "even"
-        running = [_left(r, medians) for r in costs["rows"] if r["provider"] == job_key and not r["finished"]]
-        busy = (sum(r[0] for r in running), sum(r[1] for r in running))
+        if raw_jobs and med_ratio and med_ratio > 0:
+            scale = READING_SCALE.get(job_key, 1.0)
+            busy_low = 0.0
+            busy_high = 0.0
+            for j in raw_jobs:
+                if str(j.get("provider") or "") != job_key or j.get("finished") or j.get("project") == "Orchestration":
+                    continue
+                vals = prov_job_shares.get((job_key, str(j.get("model"))), [])
+                if len(vals) < MIN_JOBS:
+                    continue
+                med_pct = _quantile(vals, 0.5)
+                u_done = job_weighted_units(j) or 0.0
+                done_pct = (u_done * scale) / med_ratio
+                rem = max(0.0, med_pct - done_pct)
+                busy_high += rem
+            busy = (busy_low, busy_high)
+        else:
+            running = [_left(r, medians) for r in costs["rows"] if r["provider"] == job_key and not r["finished"]]
+            busy = (sum(r[0] for r in running), sum(r[1] for r in running))
         # A short week whose cost per job is unknown gives no honest count.
         unknown = pace == "tight" and not session_of_week
         models = []
         for (provider, name), m in medians.items():
             if not unknown and provider == job_key and (provider, name) in recent and m["low"] > 0:
-                few = math.floor(max(0.0, room - busy[1]) / m["high"])
-                many = math.floor(max(0.0, room - busy[0]) / m["low"])
-                models.append({"name": name, "few": few, "many": many, "low": m["low"], "high": m["high"], "jobs": m["jobs"]})
+                shares_list = prov_job_shares.get((provider, name)) or job_shares_fallback.get((provider, name), [])
+                rng_low, rng_high, med_share, has_spread = _model_spread(m, shares_list)
+                few = math.floor(max(0.0, room - busy[1]) / rng_high)
+                many = math.floor(max(0.0, room - busy[0]) / rng_low)
+                models.append({
+                    "name": name,
+                    "few": few,
+                    "many": many,
+                    "low": rng_low,
+                    "high": rng_high,
+                    "median": med_share,
+                    "has_job_spread": has_spread,
+                    "jobs": m["jobs"],
+                })
         resets = state["resets_at"]
         out.append({
             "provider": key,
@@ -473,7 +569,7 @@ def plan_lines(snapshot: dict[str, Any], stop_at: float = STOP_AT) -> list[str]:
         if p["busy"][1] >= 1:
             out.append(f"  Running jobs may still take {fmt_share(*p['busy'])}.")
         for m in p["models"]:
-            out.append(f"  {m['name']}: {count_text(m)} ({fmt_share(m['low'], m['high'])} each, from {m['jobs']} jobs)")
+            out.append(f"  {m['name']}: {count_text(m)} ({model_range_text(m)})")
         if p["limit"] == "week":
             out.append("  The week is the tighter limit here, not the session.")
     actions = snapshot["actions"]
