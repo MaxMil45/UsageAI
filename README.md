@@ -4,7 +4,7 @@ A small, private command-line tool that reads your local AI coding logs and writ
 
 ## What it does
 - **Now:** One figure per allowance for Claude, ChatGPT/Codex and Gemini/Antigravity: a real reading of the running session plus the estimated use since, with reset time and run-out pace. Without a reading, an estimate marked rough. Warns at 60% and 80%.
-- **What fits now (`plan`):** For each provider, how much of the session and week is left, how many more jobs of each model usually fit before 90% of a session (less what running jobs may still use), whether the week is the tighter limit, and which allowance to use first because it resets soon with much unused. Models need 3 finished jobs and use in the last 14 days.
+- **What fits now (`plan`):** For each provider, how much of the session and week is left, how many more jobs of each model usually fit before 90% of a session (or a provider's own saved limit; less what running jobs may still use), whether the week is the tighter limit, which allowance to use first because it resets soon with much unused, any saved provider note, and a fast-drop line when recent readings from the same session rose steeply. Models need 3 finished jobs and use in the last 14 days.
 - **Check a message (`check`):** Before sending a message to an AI agent, checks the opening (plainly calling a good short message specific, and showing your own Claude log comparison for open-ended ones; comparison, not proof), flags common token-wasting gaps (open-ended wording, missing file/folder/project on edit requests with a note for short follow-ups, missing or vague finish lines such as "nicer" or "faster", several separate jobs with a reminder that small related ones are fine together, or a long pasted block), shows one line per provider that has room with only its cheapest suitable model (`use first` when `plan` recommends it; cost only, not quality), and gives a short ready-to-fill draft only when something is missing. The message is never saved, logged, cached, or sent anywhere.
 - **Which actions use the most:** Splits Claude use by action (reading files, writing code, thinking, starting text, Git, tests, images and so on), charging each one for the text it added and for every later step that read it again. Also compares chats by how the first request was written (short and specific, open-ended, or a full brief). Claude logs only.
 - **Do this to use less:** Advice from those measurements, largest share first. Also flags chats over 200k tokens used in the last 3 hours, long chats taken up again after the cache ran out (how often, estimated extra cost), and the share of use in subagents (Claude logs only).
@@ -56,6 +56,20 @@ python -m usagenotes reading gemini --session-left 40 --session-resets-in 3h --w
 ```
 
 `claude` and `codex` work the same way. Add `--at HH:MM` for a reading taken earlier; relative reset times count from that moment. Readings are kept in `data/readings.jsonl`. The estimate adds only what was used since. For Claude and Gemini, readings calibrate tokens per percent (a session is assumed to last 5 hours), and the stated reset time sets the window. Limit refusals found in Claude or Antigravity logs, or met during a comparison, are recorded the same way.
+
+### Provider notes and fast-drop line
+
+To leave a reminder or set a lower stop limit for one provider in `plan` and `report.html`, use `note` with the same provider names as `reading` (`claude`, `codex`, `gemini`):
+
+```powershell
+python -m usagenotes note codex "Runs out fast, use Gemini first" --stop-at 60
+python -m usagenotes note          # show saved notes (or add a provider name for one)
+python -m usagenotes note codex --clear
+```
+
+Notes are stored in `data/provider_notes.json` (gitignored). `--stop-at` accepts 1 to 100; omitting it on an update keeps the saved limit, and omitting the note text keeps the saved note. Notes are flattened to one line (up to 200 characters) and escaped in the HTML report.
+
+In `plan`, a fast-drop line reports only what was measured (never a prediction) when the newest real reading (`manual`, `t3`, or `meter`) is in the current active session, is at most 60 minutes old, and is at least 15 percentage points higher than an earlier real reading from the same session (reset times within 10 minutes, 1 to 60 minutes apart) at a rate of at least 1.0 percentage point per minute. For example: `Fast drop: Went from 43% to 69% in 14 minutes (18:23 to 18:37).` It does not warn on smaller or slower rises, across a session reset, on missing reset times, on old readings, or on a single reading alone.
 - **Active time:** Uses T3 Code's completed run durations when available; otherwise sums gaps of 5 minutes or less between steps (longer pauses count as waiting for you).
 
 ## How to run

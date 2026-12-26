@@ -2,13 +2,23 @@
 
 import contextlib
 import io
+import json
 import tempfile
 import unittest
 from datetime import datetime
 from pathlib import Path
 
 from usagenotes.__main__ import main
-from usagenotes.plan import build_plan, count_text, plan_lines, week_units
+from usagenotes.plan import (
+    MAX_NOTE_LEN,
+    PROVIDER_NOTES_FILE,
+    build_plan,
+    count_text,
+    find_fast_drop,
+    load_provider_notes,
+    plan_lines,
+    week_units,
+)
 
 NOW = 1_800_000_000.0
 HOUR = 3600
@@ -113,8 +123,363 @@ class PlanTests(unittest.TestCase):
 
     def test_stop_at_is_checked(self):
         self.assertIn("stops at 70%", self.run_plan("--stop-at", "70")[0])
-        with self.assertRaises(SystemExit):
-            self.run_plan("--stop-at", "0")
+        for bad in ("0", "-5", "101", "nan", "inf", "abc"):
+            with self.assertRaises(SystemExit, msg=bad):
+                self.run_plan("--stop-at", bad)
+
+
+def _hhmm(ts):
+    return datetime.fromtimestamp(ts).strftime("%H:%M")
+
+
+def _real_reading(at, used_pct, reset=NOW + 3 * HOUR, provider="codex", source="t3"):
+    return {
+        "provider": provider,
+        "at": at,
+        "source": source,
+        "session_left": round(100.0 - used_pct, 1),
+        "session_resets_at": int(reset) if reset is not None else None,
+    }
+
+
+class ProviderNotesTests(unittest.TestCase):
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.root = Path(tmp.name)
+        self.data = self.root / "data"
+        self.data.mkdir()
+
+    def _run(self, *args):
+        out, err = io.StringIO(), io.StringIO()
+        with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+            code = main([*args, "--data-dir", str(self.data)])
+        return code, out.getvalue(), err.getvalue()
+
+    def _run_plan(self, *extra):
+        args = ["plan", "--now", str(NOW), *extra]
+        for name in ("claude", "codex", "t3", "gemini"):
+            args += [f"--{name}-dir", str(self.root / name / "missing")]
+        code, out, err = self._run(*args)
+        self.assertEqual(code, 0, err)
+        return out, (self.data / "report.html").read_text(encoding="utf-8")
+
+    def _write_readings(self, rows):
+        (self.data / "readings.jsonl").write_text("".join(json.dumps(r) + "\n" for r in rows), encoding="utf-8")
+
+    def _snapshot(self, providers, notes=None, history=None, stop=90.0, cap_stop=False):
+        readings_map = {}
+        data_map = {}
+        rows = []
+        by_model = []
+        for key, cfg in providers.items():
+            readings_map[key] = {
+                "used_pct": cfg.get("used", 40.0),
+                "week_left": cfg.get("week", 50.0),
+                "week_resets_at": cfg.get("week_resets", NOW + 3 * DAY),
+                "week_at": NOW,
+                "resets_at": cfg.get("resets", NOW + 3 * HOUR),
+                "age_seconds": 60.0,
+            }
+            data_map[key] = (list(cfg.get("readings", ())), list(cfg.get("steps", ())))
+            job_key = "antigravity" if key == "gemini" else key
+            rows.append({"provider": job_key, "model": "demo-model", "finished": True, "share": (5.0, 10.0),
+                         "project": "P", "date": datetime.fromtimestamp(NOW - DAY).strftime("%Y-%m-%d")})
+            by_model.append({"provider": job_key, "name": "demo-model", "jobs": 5, "low": 5.0, "high": 10.0})
+        for key in ("claude", "codex", "gemini"):
+            readings_map.setdefault(key, None)
+        snap = {
+            "now": {"readings": readings_map},
+            "job_costs": {"rows": rows, "by_model": by_model},
+            "actions": {"available": False},
+            "reviews": {"ask": []},
+        }
+        snap["plan"] = build_plan(snap, data_map, NOW, stop, provider_notes=notes, history=history, cap_stop=cap_stop)
+        return snap
+
+    def test_save_show_update_and_clear_notes(self):
+        code, out, _ = self._run("note")
+        self.assertEqual(code, 0)
+        self.assertIn("No provider notes saved", out)
+
+        code, out, _ = self._run("note", "codex", "Runs out fast, use Gemini first", "--stop-at", "60")
+        self.assertEqual(code, 0)
+        self.assertIn("stops at 60%", out)
+        self.assertFalse((self.data / f"{PROVIDER_NOTES_FILE}.tmp").exists())
+        self.assertFalse((self.data / "notes.md").exists())
+
+        # Updating only text keeps limit; updating only limit keeps text.
+        self._run("note", "codex", "Go easy today")
+        saved = load_provider_notes(self.data)
+        self.assertEqual(saved["codex"], {"note": "Go easy today", "stop_at": 60.0})
+        self._run("note", "codex", "--stop-at", "55")
+        saved = load_provider_notes(self.data)
+        self.assertEqual(saved["codex"], {"note": "Go easy today", "stop_at": 55.0})
+
+        # Note without limit.
+        self._run("note", "claude", "Good for careful edits")
+        saved = load_provider_notes(self.data)
+        self.assertEqual(saved["claude"], {"note": "Good for careful edits", "stop_at": None})
+
+        _, show_all, _ = self._run("note")
+        self.assertIn("ChatGPT/Codex (codex): Go easy today (stops at 55%)", show_all)
+        self.assertIn("Claude (claude): Good for careful edits", show_all)
+        _, show_one, _ = self._run("note", "claude")
+        self.assertIn("Good for careful edits", show_one)
+        self.assertNotIn("codex", show_one)
+
+        # Clear one, leave the other; clearing missing note succeeds cleanly.
+        _, cleared, _ = self._run("note", "codex", "--clear")
+        self.assertIn("Cleared note for ChatGPT/Codex (codex).", cleared)
+        self.assertNotIn("codex", load_provider_notes(self.data))
+        self.assertIn("claude", load_provider_notes(self.data))
+        _, cleared_again, _ = self._run("note", "codex", "--clear")
+        self.assertIn("No note saved", cleared_again)
+        _, show_codex, _ = self._run("note", "codex")
+        self.assertIn("No note saved", show_codex)
+
+    def test_validation_rejects_bad_providers_limits_and_text(self):
+        # Unknown provider (same list as `reading`: claude, codex, gemini).
+        for bad_provider in ("chatgpt", "openai", "unknown"):
+            with self.assertRaises(SystemExit, msg=bad_provider):
+                self._run("note", bad_provider, "hi")
+
+        # Limits outside 1..100 or not a number.
+        for bad_limit in ("0", "0.5", "-10", "100.1", "101", "abc", "nan", "inf", "-inf"):
+            with self.assertRaises(SystemExit, msg=bad_limit):
+                self._run("note", "codex", "hi", "--stop-at", bad_limit)
+
+        # Boundary limits 1 and 100 and fractional 62.5 are accepted.
+        for ok_limit, expected in (("1", 1.0), ("100", 100.0), ("62.5", 62.5)):
+            code, _, _ = self._run("note", "gemini", "--stop-at", ok_limit)
+            self.assertEqual(code, 0)
+            self.assertEqual(load_provider_notes(self.data)["gemini"]["stop_at"], expected)
+
+        # Empty, whitespace-only, or control-only notes are rejected.
+        for empty in ("", "   ", "\n\t\x00"):
+            with self.assertRaises(SystemExit, msg=repr(empty)):
+                self._run("note", "codex", empty)
+
+        # --clear cannot be combined with text or --stop-at; flags need a provider.
+        for bad_args in (
+            ("note", "codex", "--clear", "hi"),
+            ("note", "codex", "--clear", "--stop-at", "60"),
+            ("note", "--clear"),
+            ("note", "--stop-at", "60"),
+        ):
+            with self.assertRaises(SystemExit, msg=repr(bad_args)):
+                self._run(*bad_args)
+
+    def test_long_multiline_quotes_and_html_note(self):
+        long_text = "word " * 80
+        code, out, _ = self._run("note", "codex", long_text)
+        self.assertEqual(code, 0)
+        self.assertIn(f"shortened to {MAX_NOTE_LEN} characters", out)
+        saved_note = load_provider_notes(self.data)["codex"]["note"]
+        self.assertLessEqual(len(saved_note), MAX_NOTE_LEN)
+        self.assertTrue(saved_note.endswith("..."))
+
+        tricky = 'Use "Gemini" first\nline 2\t<script>alert("x")</script> & \'check\''
+        self._run("note", "codex", tricky, "--stop-at", "60")
+        self._write_readings([_real_reading(NOW - 60, 40.0)])
+        text, report = self._run_plan()
+        note_line = next(line for line in text.splitlines() if line.strip().startswith("Note:"))
+        self.assertEqual(note_line, '  Note: Use "Gemini" first line 2 <script>alert("x")</script> & \'check\'')
+        self.assertNotIn("<script>alert", report)
+        self.assertIn("&lt;script&gt;alert(&quot;x&quot;)&lt;/script&gt; &amp; &#x27;check&#x27;", report)
+
+    def test_missing_and_damaged_notes_file_do_not_break_plan(self):
+        self._write_readings([_real_reading(NOW - 60, 40.0)])
+        # Missing file: normal plan header with default 90%.
+        text, _ = self._run_plan()
+        self.assertIn("What fits now (estimates; stops at 90% of a session)", text)
+        self.assertNotIn("Note:", text)
+
+        notes_path = self.data / PROVIDER_NOTES_FILE
+        for raw in (b"{broken", b"[]", b"null", b"\xff\xfe"):
+            notes_path.write_bytes(raw)
+            self.assertEqual(load_provider_notes(self.data), {})
+            text, _ = self._run_plan()
+            self.assertIn("ChatGPT/Codex: 40% of this session used", text)
+            with self.assertRaises(SystemExit):
+                self._run("note", "codex", "new")
+            with self.assertRaises(SystemExit):
+                self._run("note", "codex", "--clear")
+
+        # Valid JSON with bad entry types and invalid stop_at values.
+        notes_path.write_text(json.dumps({
+            "codex": {"note": "Still works", "stop_at": "60"},
+            "claude": {"note": "Bool ignored", "stop_at": True},
+            "gemini": "not a dict",
+            "other": {"note": "ignored", "stop_at": 50},
+        }), encoding="utf-8")
+        self.assertEqual(load_provider_notes(self.data), {
+            "codex": {"note": "Still works", "stop_at": None},
+            "claude": {"note": "Bool ignored", "stop_at": None},
+        })
+        text, _ = self._run_plan()
+        self.assertIn("Note: Still works", text)
+        self.assertIn("stops at 90% of a session", text)
+
+    def test_limit_already_passed_and_week_tighter_than_lower_limit(self):
+        # Limit already passed: 65% used with 60% stop -> start nothing, no use_first, note still shown.
+        snap = self._snapshot(
+            {"codex": {"used": 65.0, "resets": NOW + 30 * 60}},
+            notes={"codex": {"note": "Wait for reset", "stop_at": 60.0}},
+        )
+        p = snap["plan"][0]
+        self.assertEqual((p["room_pct"], p["limit"], p["use_first"]), (0.0, "session", False))
+        text = "\n".join(plan_lines(snap))
+        self.assertIn("Note: Wait for reset", text)
+        self.assertIn("Stops at 60% of this session.", text)
+        self.assertIn("Start nothing here: the session limit is too close.", text)
+        self.assertNotIn("Use this first:", text)
+        self.assertNotIn("demo-model:", text)
+
+        # Week limit tighter than the provider's lower 60% session limit.
+        # Session: 40% used, stop at 60% -> room 20%. Week: 6% left, keep 5%, session = 10% of week -> room 10%.
+        readings = [reading(NOW - 9 * HOUR, 0, 60), reading(NOW - HOUR, 50, 50, units=50.0)]
+        for r in readings:
+            r["provider"] = "codex"
+        steps = [(NOW - 5 * HOUR, 100.0)]
+        snap_week = self._snapshot(
+            {"codex": {"used": 40.0, "week": 6.0, "readings": readings, "steps": steps}},
+            notes={"codex": {"note": "Careful", "stop_at": 60.0}},
+        )
+        pw = snap_week["plan"][0]
+        self.assertEqual((pw["limit"], pw["room_pct"], pw["stop_at"]), ("week", 10.0, 60.0))
+        week_text = "\n".join(plan_lines(snap_week))
+        self.assertIn("Stops at 60% of this session.", week_text)
+        self.assertIn("The week is the tighter limit here, not the session.", week_text)
+
+    def test_header_stays_true_when_limits_differ(self):
+        # Single provider at 60%: header shows 60%.
+        s1 = self._snapshot({"codex": {"used": 30.0}}, notes={"codex": {"note": "", "stop_at": 60.0}})
+        self.assertEqual(plan_lines(s1)[0], "What fits now (estimates; stops at 60% of a session)")
+
+        # Mixed: one at 90% (default), one at 60%.
+        s2 = self._snapshot(
+            {"claude": {"used": 30.0}, "codex": {"used": 30.0}},
+            notes={"codex": {"note": "Go easy", "stop_at": 60.0}},
+        )
+        self.assertEqual(plan_lines(s2)[0], "What fits now (estimates; stops at 90% of a session unless noted below)")
+
+        # Mixed: neither uses default 90%.
+        s3 = self._snapshot(
+            {"claude": {"used": 30.0}, "codex": {"used": 30.0}},
+            notes={"claude": {"note": "", "stop_at": 70.0}, "codex": {"note": "", "stop_at": 60.0}},
+        )
+        self.assertEqual(plan_lines(s3)[0], "What fits now (estimates; stop limit noted under each provider)")
+
+        # Explicit --stop-at caps a higher saved limit.
+        self._run("note", "codex", "Easy", "--stop-at", "60")
+        self._write_readings([_real_reading(NOW - 60, 40.0), _real_reading(NOW - 60, 40.0, provider="claude")])
+        text50, _ = self._run_plan("--stop-at", "50")
+        self.assertIn("stops at 50% of a session", text50.splitlines()[0])
+        text70, _ = self._run_plan("--stop-at", "70")
+        self.assertIn("stops at 70% of a session unless noted below", text70.splitlines()[0])
+        self.assertIn("Stops at 60% of this session.", text70)
+
+
+class FastDropTests(unittest.TestCase):
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.root = Path(tmp.name)
+        self.data = self.root / "data"
+        self.data.mkdir()
+
+    def _run_plan(self):
+        args = ["plan", "--data-dir", str(self.data), "--now", str(NOW)]
+        for name in ("claude", "codex", "t3", "gemini"):
+            args += [f"--{name}-dir", str(self.root / name / "missing")]
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out), contextlib.redirect_stderr(io.StringIO()):
+            self.assertEqual(main(args), 0)
+        return out.getvalue(), (self.data / "report.html").read_text(encoding="utf-8")
+
+    def test_detects_steep_rise_without_predicting(self):
+        t1, t2 = NOW - 17 * 60, NOW - 3 * 60
+        rows = [_real_reading(t1, 43.0), _real_reading(t2, 69.0)]
+        (self.data / "readings.jsonl").write_text("".join(json.dumps(r) + "\n" for r in rows), encoding="utf-8")
+        text, report = self._run_plan()
+        expected = f"Went from 43% to 69% in 14 minutes ({_hhmm(t1)} to {_hhmm(t2)})."
+        self.assertIn(f"  Fast drop: {expected}", text)
+        self.assertIn(f"<strong>Fast drop:</strong> {expected}", report)
+        for predictive in ("will ", "likely", "at this rate", "run out in"):
+            self.assertNotIn(predictive, expected.lower())
+
+    def test_detects_multi_step_rise_in_same_session_and_singular_minute(self):
+        rows = [
+            _real_reading(NOW - 16 * 60, 43.0),
+            _real_reading(NOW - 9 * 60, 55.0),
+            _real_reading(NOW - 2 * 60, 69.0),
+        ]
+        drop = find_fast_drop(rows, NOW)
+        self.assertIsNotNone(drop)
+        self.assertEqual((drop["from_pct"], drop["to_pct"], drop["minutes"]), (43.0, 69.0, 14))
+
+        # Float precision boundary: 19.9% -> 34.9% in 15 min is exactly 15.0 pts at 1.0/min.
+        boundary = [_real_reading(NOW - 16 * 60, 19.9), _real_reading(NOW - 60, 34.9)]
+        self.assertIsNotNone(find_fast_drop(boundary, NOW))
+
+        # Singular 1 minute wording.
+        one_min = [_real_reading(NOW - 120, 30.0), _real_reading(NOW - 60, 50.0)]
+        (self.data / "readings.jsonl").write_text("".join(json.dumps(r) + "\n" for r in one_min), encoding="utf-8")
+        text, _ = self._run_plan()
+        self.assertIn("in 1 minute (", text)
+
+    def test_does_not_warn_on_non_qualifying_cases(self):
+        cases = {
+            "tiny change": [_real_reading(NOW - 10 * 60, 43.0), _real_reading(NOW - 5 * 60, 50.0)],
+            "slow rise": [_real_reading(NOW - 45 * 60, 40.0), _real_reading(NOW - 5 * 60, 58.0)],
+            "across session reset": [
+                _real_reading(NOW - 20 * 60, 10.0, reset=NOW - 10 * 60),
+                _real_reading(NOW - 6 * 60, 45.0, reset=NOW + 4 * HOUR),
+            ],
+            "missing reset": [
+                _real_reading(NOW - 20 * 60, 20.0, reset=None),
+                _real_reading(NOW - 6 * 60, 55.0, reset=None),
+            ],
+            "old latest reading": [
+                _real_reading(NOW - 90 * 60, 20.0),
+                _real_reading(NOW - 75 * 60, 55.0),
+            ],
+            "span too wide": [
+                _real_reading(NOW - 75 * 60, 20.0),
+                _real_reading(NOW - 5 * 60, 60.0),
+            ],
+            "one reading alone": [_real_reading(NOW - 5 * 60, 69.0)],
+            "ended session": [
+                _real_reading(NOW - 20 * 60, 20.0, reset=NOW - 2 * 60),
+                _real_reading(NOW - 6 * 60, 55.0, reset=NOW - 2 * 60),
+            ],
+            "sub-minute burst": [
+                _real_reading(NOW - 90, 20.0),
+                _real_reading(NOW - 60, 55.0),
+            ],
+            "inferred log hit ignored": [
+                _real_reading(NOW - 20 * 60, 20.0, source="t3"),
+                _real_reading(NOW - 6 * 60, 100.0, source="log"),
+            ],
+            "usage fell": [
+                _real_reading(NOW - 20 * 60, 60.0),
+                _real_reading(NOW - 6 * 60, 30.0),
+            ],
+        }
+        for name, rows in cases.items():
+            self.assertIsNone(find_fast_drop(rows, NOW), name)
+
+    def test_existing_readings_file_still_opens_and_no_fast_drop_keeps_output(self):
+        # Older format reading without `shown` field and no provider_notes.json.
+        legacy = {"provider": "codex", "at": NOW - 60, "source": "manual", "session_left": 60.0, "session_resets_at": int(NOW + 3 * HOUR)}
+        (self.data / "readings.jsonl").write_text(json.dumps(legacy) + "\n", encoding="utf-8")
+        text, report = self._run_plan()
+        self.assertIn("What fits now (estimates; stops at 90% of a session)", text)
+        self.assertIn("ChatGPT/Codex: 40% of this session used", text)
+        self.assertNotIn("Note:", text)
+        self.assertNotIn("Fast drop:", text)
+        self.assertNotIn("Fast drop:", report)
 
 
 if __name__ == "__main__":

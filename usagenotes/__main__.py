@@ -5,6 +5,7 @@ from __future__ import annotations
 import argparse
 import datetime as dt
 import json
+import math
 import sys
 import time
 import webbrowser
@@ -19,7 +20,7 @@ from .gh_prs import load_merged_prs
 from .insights import job_cost_lines, warning_lines
 from .notes import update_notes
 from .parsers import load_antigravity_data, load_claude_data, load_codex_data
-from .plan import STOP_AT, build_plan, plan_lines
+from .plan import STOP_AT, _safe_print, build_plan, load_provider_notes, note_main, plan_lines
 from .privacy import sanitize_label
 from .readings import (
     claude_steps,
@@ -209,6 +210,7 @@ def load_snapshot(
     *,
     gh_enabled: bool = True,
     stop_at: float = STOP_AT,
+    cap_stop: bool = False,
     include_reviews: bool = True,
 ) -> tuple[dict[str, Any], dict[str, Any]]:
     """Load local logs, cached PRs, readings, actions, and plan into one snapshot."""
@@ -259,6 +261,7 @@ def load_snapshot(
         snapshot["reviews"] = summarize(load_reviews(args.data_dir))
     snapshot["actions"] = load_actions(args.claude_dir, args.data_dir, now, args.days)
     snapshot["gemini_actions"] = load_gemini_actions(args.gemini_dir, args.t3_dir, args.data_dir, now, args.days)
+    provider_notes = load_provider_notes(args.data_dir)
     snapshot["plan"] = build_plan(
         snapshot,
         {
@@ -268,6 +271,9 @@ def load_snapshot(
         },
         now,
         stop_at,
+        provider_notes=provider_notes,
+        history={key: [r for r in archive if r.get("provider") == key] for key in PROVIDERS},
+        cap_stop=cap_stop,
     )
     return snapshot, merged_prs
 
@@ -297,6 +303,10 @@ def main(argv: list[str] | None = None) -> int:
     # `python -m usagenotes reading gemini --session-left 40 --session-resets-in 3h`
     if argv and argv[0] == "reading":
         return _reading_main(argv[1:])
+
+    # `python -m usagenotes note codex "Runs out fast" --stop-at 60`
+    if argv and argv[0] == "note":
+        return note_main(argv[1:], DEFAULT_ROOT / "data")
 
     # `python -m usagenotes review MyRepo#12 --model NAME --fault wording:review:"unclear"`
     if argv and argv[0] == "review":
@@ -329,21 +339,24 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--gemini-dir", type=Path, default=home / ".gemini" / "antigravity")
     parser.add_argument("--now", default=None, help=argparse.SUPPRESS)
     if plan_only:
-        parser.add_argument("--stop-at", type=float, default=STOP_AT, metavar="PERCENT",
-                            help=f"Plan up to this much of a session (default: {STOP_AT:.0f})")
+        parser.add_argument("--stop-at", type=float, default=None, metavar="PERCENT",
+                            help=f"Plan up to this much of a session (default: {STOP_AT:.0f}, or each provider's saved limit)")
     args = parser.parse_args(argv)
     if plan_only:
-        if not 0 < args.stop_at <= 100:
+        if args.stop_at is not None and (not math.isfinite(args.stop_at) or not 0 < args.stop_at <= 100):
             parser.error("--stop-at must be above 0 and at most 100")
         args.no_gh = args.no_notes = True  # quick, and only the saved PR results
 
     t0 = time.perf_counter()
     now = _parse_now(args.now)
+    explicit_stop = plan_only and args.stop_at is not None
+    effective_stop = args.stop_at if explicit_stop else STOP_AT
     snapshot, merged_prs = load_snapshot(
         args,
         now,
         gh_enabled=not args.no_gh,
-        stop_at=args.stop_at if plan_only else STOP_AT,
+        stop_at=effective_stop,
+        cap_stop=explicit_stop,
     )
 
     # Write per-job records (data/jobs.jsonl) for future model comparisons.
@@ -365,7 +378,7 @@ def main(argv: list[str] | None = None) -> int:
         compact["jobs"] = [{k: v for k, v in j.items() if k != "words"} for j in snapshot["jobs"]]
         print(json.dumps(compact, indent=2))
     elif plan_only:
-        print("\n".join(plan_lines(snapshot, args.stop_at)))
+        _safe_print("\n".join(plan_lines(snapshot, effective_stop)))
     else:
         _print_summary(snapshot, report_path, notes_stats, elapsed)
 
