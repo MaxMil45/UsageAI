@@ -74,7 +74,7 @@ CLI_LIMITATIONS: dict[str, str] = {
         "does not OS-sandbox the unittest process itself; one live check on 25 December 2026 blocked other programs, network access and files outside the folder. "
         "If `--allow-shell` is passed, unfiltered Bash is allowed and NOT OS-sandboxed. "
         "No built-in subscription-% stop flag exists; the runner checks local logs between runs, but these runs are "
-        "not saved to the logs, so the % does not include them. Use `--max-runs` for a firm limit."
+        "not saved to the logs, so the % does not include them. Live `--run` commands require a positive `--max-runs <N>`."
     ),
     "codex": (
         "Uses `codex exec --json --ephemeral --ignore-user-config --ignore-rules "
@@ -85,14 +85,14 @@ CLI_LIMITATIONS: dict[str, str] = {
         "Writes are sandboxed to the temp folder, but reads outside the temp folder are not guaranteed "
         "to be blocked on Windows. Auth still uses CODEX_HOME. "
         "No built-in allowance-% stop flag exists; the runner checks local logs between runs, but `--ephemeral` runs "
-        "are not saved there, so the % does not include them. Use `--max-runs` for a firm limit."
+        "are not saved there, so the % does not include them. Live `--run` commands require a positive `--max-runs <N>`."
     ),
     "gemini": (
         "No Gemini/Antigravity CLI binary (`gemini`, `gemini-cli`, `antigravity`, `agy`) was found on this machine. "
         "If one is installed later, supply `--gemini-cmd <binary>`. "
         "The Gemini percentage is not saved in the files this tool reads, though T3 Code's usage page shows it. "
-        "Enter it with `python -m usagenotes reading gemini`; without a reading or a logged limit hit, `--run` "
-        "requires `--max-runs <N>`. Which tools the Gemini CLI allows has not been verified."
+        "Enter it with `python -m usagenotes reading gemini`. Every live `--run` requires a positive `--max-runs <N>`, "
+        "because these runs are not counted in the local allowance percentage. Which tools the Gemini CLI allows has not been verified."
     ),
     "fake": (
         "Local fake runner command used for testing the harness without calling any model."
@@ -916,7 +916,7 @@ def _print_dry_run_plan(
     limit_txt = f"{max_allowance_pct:.0f}% allowance"
     if max_runs is not None:
         limit_txt += f", max {max_runs} runs"
-    print(f"Stop limit: {limit_txt} (use --run to execute real runs)")
+    print(f"Stop limit: {limit_txt} (use --run with a positive --max-runs <N> to execute real runs)")
     print("What this number of tasks can detect:")
     for line in detectable_lines(len(tasks)):
         print(f"  {line}")
@@ -1033,6 +1033,17 @@ def run_compare(
         repeats=repeats,
     )
 
+    scheduled = len(schedule)
+    sched_word = "run" if scheduled == 1 else "runs"
+    cap_reason = "comparison runs are not counted in the local allowance percentage"
+    if max_runs is not None and (isinstance(max_runs, bool) or not isinstance(max_runs, int) or max_runs < 1):
+        if do_run:
+            raise ValueError(
+                f"--max-runs must be a positive whole number, got {max_runs!r}. "
+                f"Add --max-runs <N> to run with --run ({scheduled} {sched_word} scheduled; {cap_reason})."
+            )
+        raise ValueError(f"--max-runs must be a positive whole number, got {max_runs!r}.")
+
     if not do_run:
         _print_dry_run_plan(
             specs=specs,
@@ -1050,7 +1061,7 @@ def run_compare(
             "mode": "dry_run",
             "pilot": pilot,
             "task_set_version": TASK_SET_VERSION,
-            "total_runs": len(schedule),
+            "total_runs": scheduled,
             "tasks": [t["id"] for t in tasks],
             "estimate": est,
             "cli_versions": cli_versions,
@@ -1058,38 +1069,30 @@ def run_compare(
             "stopped_reason": None,
         }
 
+    if max_runs is None:
+        raise ValueError(
+            f"Add --max-runs <N> with a positive whole number to run with --run "
+            f"({scheduled} {sched_word} scheduled; {cap_reason})."
+        )
+
     missing = [p for p, (ok, _) in cli_versions.items() if not ok]
     if missing:
         raise RuntimeError(f"Required CLI tool(s) unavailable: {', '.join(missing)}")
 
-    # Require explicit --max-runs when any provider has no local percentage reading.
-    now_check = time.time()
-    initial_allowances: dict[str, float | None] = {}
-    for prov in sorted({sp["provider"] for sp in specs}):
-        initial_allowances[prov] = _read_allowance_pct(
-            prov,
-            data_dir=data_dir,
-            claude_dir=claude_dir,
-            codex_dir=codex_dir,
-            t3_dir=t3_dir,
-            gemini_dir=gemini_dir,
-            now=now_check,
-            allowance_override=allowance_override,
-        )
-    no_pct_provs = [p for p, pct in initial_allowances.items() if pct is None]
-    if no_pct_provs and (max_runs is None or max_runs < 1):
-        raise ValueError(
-            f"No local allowance percentage is available for: {', '.join(no_pct_provs)}. "
-            "Pass an explicit --max-runs <N> when running with --run."
-        )
+    run_cap = min(max_runs, scheduled)
+    cap_word = "run" if run_cap == 1 else "runs"
+    print(
+        f"Will start at most {run_cap} {cap_word} "
+        f"({scheduled} {sched_word} scheduled, --max-runs {max_runs})."
+    )
 
     run_id = dt.datetime.now(dt.timezone.utc).strftime("%Y%m%dT%H%M%SZ")
     new_records: list[dict[str, Any]] = []
     stopped_reason: str | None = None
 
     for idx, item in enumerate(schedule, 1):
-        if max_runs is not None and len(new_records) >= max_runs:
-            stopped_reason = f"Stopped before run {idx}/{len(schedule)}: reached --max-runs {max_runs}."
+        if len(new_records) >= max_runs:
+            stopped_reason = f"Stopped before run {idx}/{scheduled}: reached --max-runs {max_runs}."
             print(stopped_reason)
             break
 
@@ -1104,10 +1107,6 @@ def run_compare(
             now=time.time(),
             allowance_override=allowance_override,
         )
-        if allowance is None and max_runs is None:
-            stopped_reason = f"Stopped before run {idx}/{len(schedule)}: {prov} percentage can no longer be read."
-            print(stopped_reason)
-            break
         if allowance is not None and allowance >= max_allowance_pct:
             stopped_reason = (
                 f"Stopped before run {idx}/{len(schedule)}: {prov} allowance is "
@@ -1177,7 +1176,7 @@ def compare_main(argv: list[str]) -> int:
     parser.add_argument("--repeats", type=int, default=DEFAULT_REPEATS, help="Repeats per task per model (default: 1)")
     parser.add_argument("--pilot", action="store_true", help="Run 1 short task x 1 repeat to measure a real estimate for the full suite")
     parser.add_argument("--max-allowance-pct", type=float, default=DEFAULT_MAX_ALLOWANCE_PCT, help="Stop when allowance reaches this %% (default: 60)")
-    parser.add_argument("--max-runs", type=int, default=None, help="Hard cap on runs (required when a provider has no local allowance %%)")
+    parser.add_argument("--max-runs", type=int, default=None, help="Hard cap on runs (required positive whole number for --run)")
     parser.add_argument("--timeout", type=int, default=DEFAULT_TIMEOUT_SECONDS, help="Per-run timeout in seconds (default: 900)")
     parser.add_argument("--seed", type=int, default=None, help="Optional shuffle seed for reproducible run order")
     parser.add_argument("--dry-run", action="store_true", help="Print plan without running models (this is the default)")

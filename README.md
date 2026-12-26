@@ -12,7 +12,7 @@ A small, private command-line tool that reads your local AI coding logs and writ
 - **Where it went:** Splits usage by project, thread, model, and kind of work (`building`, `reading`, `testing`, `chat history read again`, `other`). Project names come from a title that names the project (such as `MyApp: fix the menu`), the folders your tool calls actually used, your own PR links, T3 Code metadata, or `cwd` — never from temporary scratch folder ids.
 - **By model and effort:** Records one line per job in `data/jobs.jsonl` (provider, exact model id, effort, project, times, active duration, split token counts, turns, follow-ups, outcome) and shows medians by model and effort. New model names work without changing code. Models got different jobs, so the table is not a fair test.
 - **Re-reading and shortening:** Shows, for each provider where logs allow it, share of estimated cost by token type (new input, cache read, 5-minute and 1-hour cache write when logged, output) with the exact ratios used; re-reading by chat size at each step (under 100k, 100k to 200k, 200k to 400k, over 400k); median starting text size and its share of re-reading; top 10 chats by re-reading; and a "what if" range for shortening chats at 150k, 200k, and 300k including the cost of making and re-reading summaries.
-- **Fair model test (`compare`):** Runs 20 small coding tasks (invented code, hidden checks kept outside the temp folder) through installed CLI tools. `--dry-run` is the default and prints the smallest difference the set can detect; real runs need `--run`, mix model order, default to 1 repeat, stop at 60% allowance and record refusal/timeout/crash separately. Models are compared task by task, failed runs count in cost per solved task, and task-set and CLI versions are never mixed.
+- **Fair model test (`compare`):** Runs 20 small coding tasks (invented code, hidden checks kept outside the temp folder) through installed CLI tools. `--dry-run` is the default and prints the smallest difference the set can detect; real runs need `--run` and a positive `--max-runs <N>`, mix model order, default to 1 repeat, also stop at 60% allowance when a reading reaches it, and record refusal/timeout/crash separately. Models are compared task by task, failed runs count in cost per solved task, and task-set and CLI versions are never mixed.
 - **What came out:** Lists merged PR counts per project beside usage using read-only `gh` queries on your own repositories. Ties a PR to an individual job only when linked directly to that job or thread (not merely merged in the same project). A merged PR is not the same as value; mark jobs `useful` or `not-useful` from the command line.
 - **Reviews (`review`):** Records what was wrong with a finished change, who found it, and whether it was seen working. A kind of fault that comes up in two or more changes becomes a line to ask for in the next brief.
 - **Words in requests:** Compares request words against similar jobs (same project, model, and thread length), dropping project names (read at runtime from your data), file names, numbers, and boilerplate words. Hides words in fewer than 8 jobs and hides weak results. Correlations never prove a cause.
@@ -93,10 +93,10 @@ python -m usagenotes review
 python -m usagenotes compare --models brand-new-model,other-model
 
 # Run a 1-task pilot first to measure real expected token use
-python -m usagenotes compare --models claude:my-model:high --pilot --run
+python -m usagenotes compare --models claude:my-model:high --pilot --run --max-runs 1
 
-# Run the comparison (1 repeat, mixed order, stops at 60% allowance by default)
-python -m usagenotes compare --models claude:my-model:high,codex:other-model:medium --run
+# Run the comparison (1 repeat, mixed order, hard cap required; also stops at 60% allowance by default)
+python -m usagenotes compare --models claude:my-model:high,codex:other-model:medium --run --max-runs 4
 ```
 
 On Windows, you can also double-click `usagenotes.cmd`.
@@ -105,8 +105,8 @@ On Windows, you can also double-click `usagenotes.cmd`.
 - **New models:** Pass any model name with `--models`. Use `provider:model[:effort]` to override provider guessing.
 - **Claude Code:** Runs with `--restricted --strict-mcp-config --permission-mode manual --permission-prompts none --no-session-persistence --disable-slash-commands --tools Read,Edit,Write,Glob,Grep,Bash --allowedTools Read Edit Write Glob Grep "Bash(python -m unittest)"`. File tools stay inside the temp folder. The only command allowed is exactly `python -m unittest` (plus the read-only ones such as `ls` that Claude Code always permits). The tests it runs are not OS-sandboxed. `--allow-shell` enables unfiltered Bash.
 - **Codex:** Runs with `codex exec --json --ephemeral --ignore-user-config --ignore-rules --skip-git-repo-check --no-read-memories --no-subagents --web-search disabled -s workspace-write -C <temp_dir>`. Codex has broader shell access than Claude's default unittest-only rule. Writes stay in the temp folder, but reads outside it are not guaranteed to be blocked on Windows.
-- **Gemini:** Supported when a Gemini CLI binary is installed (pass `--gemini-cmd <path>` if needed); not yet tried against a real one. Without a reading or a logged limit hit, `--run` requires `--max-runs <N>`.
-- **Stop limit:** Comparison runs are not saved to the Claude or Codex logs, so the 60% check does not see their own use. Use `--max-runs` for a firm limit.
+- **Gemini:** Supported when a Gemini CLI binary is installed (pass `--gemini-cmd <path>` if needed); not yet tried against a real one.
+- **Stop limit:** Comparison runs are not saved to the local Claude, Codex, or Gemini logs that this tool reads, so the 60% check does not see their own use. Every `--run` therefore requires a positive `--max-runs <N>`; a reading that reaches `--max-allowance-pct` (60% by default) still stops early before the cap.
 - **Model vs. tool:** Runs with different allowed tools are kept in separate rows. A comparison inside one CLI is fair for models; one across CLIs compares model plus tool.
 - **What it does not measure:** Large real repos, multi-turn human feedback, code taste, web/docs research, IDE/MCP workflows, or exact subscription billing. Never judge a model from one run.
 
