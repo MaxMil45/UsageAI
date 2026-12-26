@@ -8,7 +8,7 @@ from typing import Any
 
 from .actions import MIN_CHATS as ACTION_MIN_CHATS, advice as action_advice
 from .insights import fmt_share, job_cost_lines, warning_lines
-from .plan import PACE, UNKNOWN, count_text
+from .plan import PACE, STOP_AT, UNKNOWN, _fmt_pct, count_text, fast_drop_text
 
 from .cache import atomic_write_text
 
@@ -381,24 +381,42 @@ def render_html(snapshot: dict[str, Any], notes_stats: dict[str, int] | None = N
     )
 
     # --- Section: what fits now ---
-    plan_html = "".join(
-        f"<h3>{_esc(p['label'])}</h3><p>"
-        + (
+    plan_parts: list[str] = []
+    for p in snapshot.get("plan") or []:
+        stop_txt = ""
+        p_stop = p.get("stop_at")
+        if p_stop is not None and (p.get("saved_stop") or round(float(p_stop), 1) != STOP_AT):
+            stop_txt = f" Stops at {_fmt_pct(float(p_stop))}% of a session."
+        summary = (
             f"Start nothing here: the {p['limit']} limit is too close."
             if p["room_pct"] <= 0
             else UNKNOWN if p["unknown"]
             else f"Room for about {p['room_pct']:.0f}% of a session"
             + (", held back by the week." if p["limit"] == "week" else ".")
         )
-        + (f" Week: {PACE[p['week_pace']]}." if p["week_pace"] else "")
-        + (" Use this one first, its session resets soon." if p["use_first"] else "")
-        + "</p>"
-        + (
-            "<ul class='compact'>" + "".join(f"<li>{_esc(m['name'])}: {count_text(m)} ({_esc(fmt_share(m['low'], m['high']))} each)</li>" for m in p["models"]) + "</ul>"
-            if p["models"] and p["room_pct"] > 0 else ""
+        block = (
+            f"<h3>{_esc(p['label'])}</h3><p>"
+            + _esc(summary)
+            + _esc(stop_txt)
+            + (f" Week: {_esc(PACE[p['week_pace']])}." if p["week_pace"] else "")
+            + (" Use this one first, its session resets soon." if p["use_first"] else "")
+            + "</p>"
         )
-        for p in snapshot.get("plan") or []
-    ) or "<p class='sub'>No usage reading yet.</p>"
+        if p.get("note"):
+            block += f"<div class='note'><strong>Note:</strong> {_esc(p['note'])}</div>"
+        if p.get("fast_drop"):
+            block += f"<p class='sub'><strong>Fast drop:</strong> {_esc(fast_drop_text(p['fast_drop']))}</p>"
+        if p["models"] and p["room_pct"] > 0:
+            block += (
+                "<ul class='compact'>"
+                + "".join(
+                    f"<li>{_esc(m['name'])}: {count_text(m)} ({_esc(fmt_share(m['low'], m['high']))} each)</li>"
+                    for m in p["models"]
+                )
+                + "</ul>"
+            )
+        plan_parts.append(block)
+    plan_html = "".join(plan_parts) or "<p class='sub'>No usage reading yet.</p>"
 
     jc = snapshot.get("job_costs") or {"rows": [], "with_result": 0, "without_result": 0, "running": 0, "uncalibrated": [],
                                       "by_model": [], "by_project": [], "orchestration": []}
