@@ -10,6 +10,7 @@ from .actions import MIN_CHATS as ACTION_MIN_CHATS, advice as action_advice
 from .forecast import _fmt_pct as _fc_pct, _fmt_tok as _fc_tok
 from .insights import fmt_share, job_cost_lines, warning_lines
 from .plan import PACE, STOP_AT, UNKNOWN, _fmt_pct, count_text, fast_drop_text, model_range_text
+from .repeats import HONESTY_NOTE as REPEAT_HONESTY_NOTE
 
 from .cache import atomic_write_text
 
@@ -138,6 +139,7 @@ code {
   padding: 1px 4px;
   border-radius: 4px;
 }
+.path-cell { overflow-wrap: anywhere; min-width: 165px; }
 footer { color: var(--muted); font-size: 0.82rem; text-align: center; padding: 8px 0 18px; }
 a { color: var(--accent); }
 @media (max-width: 520px) {
@@ -754,6 +756,100 @@ def render_html(snapshot: dict[str, Any], notes_stats: dict[str, int] | None = N
         + "".join(rr_blocks)
     )
 
+    # --- Section: Same file text read again ---
+    rep_all = snapshot.get("repeats") or {}
+    repeats_section_html = ""
+    if rep_all:
+        rep_blocks: list[str] = []
+        bucket_labels = (
+            ("first_time", "First time read"),
+            ("same_chat", "Same text again (same chat)"),
+            ("earlier_chat", "Same text again (earlier chat)"),
+            ("different_part", "Same file, different text or lines"),
+        )
+        for pkey, plabel, default_tool in (("claude", "Claude", "Read"), ("gemini", "Gemini", "read_file")):
+            rep = rep_all.get(pkey) or {}
+            if not rep.get("available"):
+                rep_blocks.append(
+                    f"<div class='tile' style='margin-bottom:12px'>"
+                    f"<h3>{_esc(plabel)}</h3>"
+                    f"<p class='sub'>No {_esc(rep.get('tool_name') or default_tool)} text-file reads found in this range.</p>"
+                    f"</div>"
+                )
+                continue
+            bmap = rep.get("buckets") or {}
+            split_rows = []
+            for bkey, blabel in bucket_labels:
+                b = bmap.get(bkey) or {"reads": 0, "approx_tokens": 0, "share_pct": 0.0}
+                split_rows.append(
+                    f"<tr><td>{_esc(blabel)}</td>"
+                    f"<td class='num'>{int(b['reads']):,}</td>"
+                    f"<td class='num'>~{_fmt_toks(int(b['approx_tokens']))}</td>"
+                    f"<td class='num'>{float(b['share_pct']):.1f}%{_mini_bar(float(b['share_pct']))}</td></tr>"
+                )
+            split_table = (
+                "<div class='table-wrap'><table><thead><tr>"
+                "<th>Read type</th><th class='num'>Reads</th><th class='num'>Approx. tokens</th><th class='num'>Share</th>"
+                f"</tr></thead><tbody>{''.join(split_rows)}</tbody></table></div>"
+            )
+
+            proj_rows = []
+            for p in rep.get("by_project") or []:
+                detail_r = f"{int(p['same_text_reads']):,}"
+                if p["same_text_reads"] > 0:
+                    detail_r += f"<br><span class='sub'>{int(p['same_chat_reads'])} same, {int(p['earlier_chat_reads'])} earlier</span>"
+                proj_rows.append(
+                    f"<tr><td>{_esc(p['project'])}</td>"
+                    f"<td class='num'>{int(p['chats'])}</td>"
+                    f"<td class='num'>{float(p['same_text_pct']):.1f}%{_mini_bar(float(p['same_text_pct']))}</td>"
+                    f"<td class='num'>{detail_r}</td>"
+                    f"<td class='num'>~{_fmt_toks(int(p['same_text_tokens']))}</td></tr>"
+                )
+            proj_table = (
+                "<div class='table-wrap'><table><thead><tr>"
+                "<th>Project</th><th class='num'>Chats</th><th class='num'>Same text</th>"
+                "<th class='num'>Repeated</th><th class='num'>Approx. tok</th>"
+                f"</tr></thead><tbody>{''.join(proj_rows)}</tbody></table></div>"
+                if proj_rows
+                else "<p class='sub'>No project rows in this range.</p>"
+            )
+
+            file_rows = []
+            for f in rep.get("top_files") or []:
+                chat_word = "chat" if int(f["chats"]) == 1 else "chats"
+                file_rows.append(
+                    f"<tr><td class='path-cell'><code>{_esc(f['display_path'])}</code>"
+                    f"<br><span class='sub'>{_esc(f['project'])} · {int(f['chats'])} {chat_word}</span></td>"
+                    f"<td class='num'>{int(f['same_text_reads']):,}"
+                    f"<br><span class='sub'>{int(f['same_chat_reads'])} same, {int(f['earlier_chat_reads'])} earlier</span></td>"
+                    f"<td class='num'>~{_fmt_toks(int(f['same_text_tokens']))}</td></tr>"
+                )
+            files_table = (
+                "<div class='table-wrap'><table><thead><tr>"
+                "<th>File</th><th class='num'>Repeated</th><th class='num'>Approx. tok</th>"
+                f"</tr></thead><tbody>{''.join(file_rows)}</tbody></table></div>"
+                if file_rows
+                else "<p class='sub'>No file had the same text read more than once in this range.</p>"
+            )
+
+            rep_blocks.append(
+                f"<div class='tile' style='margin-bottom:12px'>"
+                f"<h3>{_esc(plabel)} ({_esc(rep['tool_name'])} tool · {int(rep['total_reads']):,} reads across "
+                f"{int(rep['chats'])} chats · {float(rep['same_text_pct']):.1f}% same text again, "
+                f"~{_fmt_toks(int(rep['same_text_tokens']))} approx. tokens)</h3>"
+                f"{split_table}"
+                f"<h3>By project</h3>{proj_table}"
+                f"<h3>Files repeated most</h3>{files_table}"
+                f"</div>"
+            )
+        repeats_section_html = (
+            "<section id='repeats'>"
+            "<h2>Same file text read again</h2>"
+            f"<div class='note'><strong>How to read this:</strong> {_esc(REPEAT_HONESTY_NOTE)}</div>"
+            + "".join(rep_blocks)
+            + "</section>"
+        )
+
     # --- Section: By model and effort (median) ---
     def _fmt_sec(sec: float | None) -> str:
         if sec is None:
@@ -883,6 +979,8 @@ def render_html(snapshot: dict[str, Any], notes_stats: dict[str, int] | None = N
   <h2>Re-reading &amp; what-if shortening</h2>
   {rereading_html}
 </section>
+
+{repeats_section_html}
 
 <section id="models">
   <h2>By model and effort (medians)</h2>

@@ -36,6 +36,7 @@ from .readings import (
     sync_t3,
 )
 from .report import write_report
+from .repeats import load_repeats, repeat_summary_lines, repeats_main
 from .reviews import load_reviews, review_lines, review_main, summarize
 from .t3_db import load_t3_metadata
 
@@ -131,6 +132,9 @@ def _print_summary(snapshot: dict[str, Any], report_path: Path, notes_stats: dic
         if wi_txt:
             print(f"  what-if shortening (incl. summaries): {wi_txt}")
 
+    for line in repeat_summary_lines(snapshot.get("repeats")):
+        print(line)
+
     wd = snapshot["words"]
     if not wd["enough_data"]:
         print(f"Words: not enough comparable data yet ({wd['comparable_jobs']} comparable jobs; min {wd['min_jobs_rule']} per word).")
@@ -213,6 +217,7 @@ def load_snapshot(
     stop_at: float = STOP_AT,
     cap_stop: bool = False,
     include_reviews: bool = True,
+    include_repeats: bool = True,
 ) -> tuple[dict[str, Any], dict[str, Any]]:
     """Load local logs, cached PRs, readings, actions, and plan into one snapshot."""
     args.data_dir.mkdir(parents=True, exist_ok=True)
@@ -262,6 +267,22 @@ def load_snapshot(
         snapshot["reviews"] = summarize(load_reviews(args.data_dir))
     snapshot["actions"] = load_actions(args.claude_dir, args.data_dir, now, args.days)
     snapshot["gemini_actions"] = load_gemini_actions(args.gemini_dir, args.t3_dir, args.data_dir, now, args.days)
+    if include_repeats:
+        session_projects = {
+            str(j["session_id"]): str(j["project"])
+            for j in snapshot["jobs"]
+            if j.get("session_id") and j.get("project")
+        }
+        snapshot["repeats"] = load_repeats(
+            claude_dir=args.claude_dir,
+            gemini_dir=args.gemini_dir,
+            t3_dir=args.t3_dir,
+            data_dir=args.data_dir,
+            now=now,
+            lookback_days=args.days,
+            session_projects=session_projects,
+            t3_meta=t3_meta,
+        )
     provider_notes = load_provider_notes(args.data_dir)
     readings_by_prov = {
         "claude": claude_data["readings"],
@@ -328,6 +349,10 @@ def main(argv: list[str] | None = None) -> int:
     if argv and argv[0] == "forecast":
         return forecast_main(argv[1:], DEFAULT_ROOT / "data")
 
+    # `python -m usagenotes repeats` shows how often chats read the same file text again.
+    if argv and argv[0] == "repeats":
+        return repeats_main(argv[1:], DEFAULT_ROOT / "data")
+
     # `python -m usagenotes plan` shows what fits in the allowance that is left.
     plan_only = bool(argv) and argv[0] == "plan"
     if plan_only:
@@ -362,12 +387,17 @@ def main(argv: list[str] | None = None) -> int:
     now = _parse_now(args.now)
     explicit_stop = plan_only and args.stop_at is not None
     effective_stop = args.stop_at if explicit_stop else STOP_AT
+    has_repeats_cache = (
+        (args.data_dir / "claude_repeats_cache.json").exists()
+        or (args.data_dir / "gemini_repeats_cache.json").exists()
+    )
     snapshot, merged_prs = load_snapshot(
         args,
         now,
         gh_enabled=not args.no_gh,
         stop_at=effective_stop,
         cap_stop=explicit_stop,
+        include_repeats=(not plan_only) or has_repeats_cache,
     )
 
     # Write per-job records (data/jobs.jsonl) for future model comparisons.

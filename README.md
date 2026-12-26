@@ -13,6 +13,7 @@ A small, private command-line tool that reads your local AI coding logs and writ
 - **Where it went:** Splits usage by project, thread, model, and kind of work (`building`, `reading`, `testing`, `chat history read again`, `other`). Project names come from a title that names the project (such as `MyApp: fix the menu`), the folders your tool calls actually used, your own PR links, T3 Code metadata, or `cwd` — never from temporary scratch folder ids.
 - **By model and effort:** Records one line per job in `data/jobs.jsonl` (provider, exact model id, effort, project, times, active duration, split token counts, turns, follow-ups, outcome) and shows medians by model and effort. New model names work without changing code. Models got different jobs, so the table is not a fair test.
 - **Re-reading and shortening:** Shows, for each provider where logs allow it, share of estimated cost by token type (new input, cache read, 5-minute and 1-hour cache write when logged, output) with the exact ratios used; re-reading by chat size at each step (under 100k, 100k to 200k, 200k to 400k, over 400k); median starting text size and its share of re-reading; top 10 chats by re-reading; and a "what if" range for shortening chats at 150k, 200k, and 300k including the cost of making and re-reading summaries.
+- **Same file text read again (`repeats`):** Measures how often chats read the exact same file text again, separately for Claude (`Read` tool) and Gemini/Antigravity (`read_file` tool), matched by normalized full path and content hash (never file name alone). Splits reads chronologically into first time read, same text again in the same chat, same text again from an earlier chat, and same file with different text or lines; breaks results down by project and lists the files repeated most (with shortened relative labels, never storing file text or home-directory paths). Notes that a new chat still needs to read the file it is about to edit, so repeated reads are an upper bound rather than wasted tokens you can drive to zero.
 - **Fair model test (`compare`):** Runs 20 small coding tasks (invented code, hidden checks kept outside the temp folder) through installed CLI tools. `--dry-run` is the default and prints the smallest difference the set can detect; real runs need `--run` and a positive `--max-runs <N>`, mix model order, default to 1 repeat, also stop at 60% allowance when a reading reaches it, and record refusal/timeout/crash separately. Models are compared task by task, failed runs count in cost per solved task, and task-set and CLI versions are never mixed.
 - **What came out:** Lists merged PR counts per project beside usage using read-only `gh` queries on your own repositories. Ties a PR to an individual job only when linked directly to that job or thread (not merely merged in the same project). A merged PR is not the same as value; mark jobs `useful` or `not-useful` from the command line.
 - **Reviews (`review`):** Records what was wrong with a finished change, who found it, and whether it was seen working. A kind of fault that comes up in two or more changes becomes a line to ask for in the next brief.
@@ -86,6 +87,10 @@ python -m usagenotes plan
 # Forecast token use and session % for the next job, past efficiency, and track record
 python -m usagenotes forecast
 python -m usagenotes forecast --provider claude --model my-model
+
+# Show how often chats read the same file text again (Claude and Gemini separately)
+python -m usagenotes repeats
+python -m usagenotes repeats --days 30
 
 # Check a draft message before sending it (offline; message is never saved)
 python -m usagenotes check "In src/app.py, fix the empty input bug. Done when unit tests pass."
