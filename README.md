@@ -41,7 +41,13 @@ It never opens sign-in files, tokens, `.env`, credential stores, or `server-owne
 
 ## Real readings
 
-With T3 Code installed, each run picks up the session and week percentages T3 Code last saved for Claude, ChatGPT/Codex and Gemini (`~/.t3/caches`). Only the percentages, reset times and check time are read, and nothing is asked over the network. The summary shows how old the reading is, and one per session is kept.
+With T3 Code installed, each run picks up the session and week percentages T3 Code last saved for Claude, ChatGPT/Codex and Gemini (`~/.t3/caches`). Only the percentages, reset times and check time are read, and nothing is asked over the network. The summary shows the age of the reading and how many percentage points are estimated. Distinct checks are kept locally, including checks in the same session. Only the latest T3 check per session feeds calibration.
+
+The report saves the displayed five-hour estimate locally. The next comparable reading is checked against it and against repeating the previous percentage. The accuracy line uses only figures recorded at the time. A missing prediction stays missing, even if logs arrive later.
+
+For a separate, read-only check of older readings and local logs, run `python -m usagenotes.accuracy`. Add `--counts-only` to inspect coverage first. For a copy, use `--home` for the folder containing the provider directories, `--data-dir` for the readings folder and `--as-of` for the snapshot Unix time.
+
+This replay uses adjacent checks with known resets less than ten minutes apart, before either reset. It skips falling usage, changes in the Claude holiday offer and estimates without calibration. It rebuilds earlier totals from dated events, excluding the target event. Missing or delayed logs and overwritten readings limit what can be reconstructed. Frequent checks in one window are related. A tie at zero can mean most readings barely changed. Weekly figures have no separate estimate in the summary.
 
 Without T3 Code, or for a fresher figure, enter what a provider's usage display shows (every option is optional, but give at least one percentage; a limit hit is `--session-left 0`):
 

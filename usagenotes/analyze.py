@@ -10,7 +10,7 @@ from typing import Any
 from .classify import KIND_RULES, KINDS
 from .privacy import BRIEF_BOILERPLATE_WORDS, is_scratch_project
 from .insights import job_costs, usage_warnings
-from .readings import ago, claude_steps, codex_steps, current_state, describe, gemini_steps
+from .readings import ago, claude_steps, codex_steps, current_state, gemini_steps
 from .reread import analyze_rereading
 
 HOUR = 3600
@@ -347,7 +347,7 @@ def _allowance_rows(
             "used_pct": None if pct is None else round(pct, 1),
             "rough": rough,
             "level": warning_level(pct),
-            "detail": [d for d in detail if d],
+            "detail": [d for d in detail if d] + (["Entire figure estimated."] if rough and pct is not None else []),
             "resets_text": resets,
             "pace_text": pace["text"] if pace else "",
             "runs_out_before_reset": bool(pace and pace["runs_out_before_reset"]),
@@ -375,7 +375,13 @@ def _allowance_rows(
                 log_end = claude_now.get("resets_at") if key == "claude" else None
                 reset = log_end if log_end and log_end > now else state["at"] + 5 * HOUR
             word = "at least" if state["since_pct"] is None else "about"
-            add(label, f"{word} {min(used, 100):.0f}% used", used, False, list(describe(state)),
+            measured = 100 - state["session_left"]
+            detail = f"Reading {ago(state['age_seconds'])} old, {measured:g}% used"
+            if state["since_pct"] is None:
+                detail += ". Use since then is unknown."
+            else:
+                detail += f" + {min(used, 100) - measured:.1f} percentage points estimated."
+            add(label, f"{word} {min(used, 100):.0f}% used", used, False, [detail],
                 reset, pace_for(used, reset, 5 * HOUR), assumed)
         elif key == "claude" and claude_now.get("pct_high") and claude_now["active"]:
             low, high = claude_now["pct_low"], claude_now["pct_high"]
@@ -402,7 +408,7 @@ def _allowance_rows(
             used = 100.0 - state["week_left"]
             reset = state["week_resets_at"]
             add(f"{name} week", f"{used:.0f}% used", used, False,
-                [f"Real reading, {ago(now - state['week_at'])} old."],
+                [f"Real reading, {ago(now - state['week_at'])} old. No estimated use added."],
                 reset, pace_for(used, reset, 7 * 24 * HOUR) if reset else None)
     return rows
 
