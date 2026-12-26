@@ -7,8 +7,9 @@ from pathlib import Path
 from typing import Any
 
 from .actions import MIN_CHATS as ACTION_MIN_CHATS, advice as action_advice
+from .forecast import _fmt_pct as _fc_pct, _fmt_tok as _fc_tok
 from .insights import fmt_share, job_cost_lines, warning_lines
-from .plan import PACE, STOP_AT, UNKNOWN, _fmt_pct, count_text, fast_drop_text
+from .plan import PACE, STOP_AT, UNKNOWN, _fmt_pct, count_text, fast_drop_text, model_range_text
 
 from .cache import atomic_write_text
 
@@ -143,6 +144,8 @@ a { color: var(--accent); }
   body { padding: 10px; font-size: 14px; }
   section { padding: 12px; }
   .mini-bar { display: none; }
+  .fc-table { min-width: 680px; }
+  .fc-table td:last-child { min-width: 190px; }
 }
 """
 BASE_CSS = _CSS
@@ -410,13 +413,140 @@ def render_html(snapshot: dict[str, Any], notes_stats: dict[str, int] | None = N
             block += (
                 "<ul class='compact'>"
                 + "".join(
-                    f"<li>{_esc(m['name'])}: {count_text(m)} ({_esc(fmt_share(m['low'], m['high']))} each)</li>"
+                    f"<li>{_esc(m['name'])}: {count_text(m)} ({_esc(model_range_text(m))})</li>"
                     for m in p["models"]
                 )
                 + "</ul>"
             )
         plan_parts.append(block)
     plan_html = "".join(plan_parts) or "<p class='sub'>No usage reading yet.</p>"
+
+    # --- Section: Forecast ---
+    fc = snapshot.get("forecast") or {}
+    forecast_html = ""
+    if fc:
+        fc_rows = []
+        for item in fc.get("forecasts") or []:
+            if item.get("too_few"):
+                continue
+            pct_cell = (
+                f"~{_fc_pct(item['pct_med'])}<br><span class='sub'>{_fc_pct(item['pct_low'])}–{_fc_pct(item['pct_high'])}</span>"
+                if item.get("calibrated") and item.get("pct_med") is not None
+                else "<span class='sub'>no % yet</span>"
+            )
+            raw = item.get("raw") or {}
+            raw_cell = (
+                f"{_fc_tok(raw.get('median_total'))}<br><span class='sub'>{_fc_tok(raw.get('low_total'))}–{_fc_tok(raw.get('high_total'))}</span>"
+                if raw
+                else "—"
+            )
+            fit_txt = (item.get("fit") or {}).get("text") or ""
+            jobs_cell = str(int(item["n_past"]))
+            if item.get("basis") == "provider_fallback":
+                jobs_cell += f"<br><span class='sub'>fallback ({int(item.get('n_model') or 0)} own)</span>"
+            fc_rows.append(
+                f"<tr><td>{_esc(item['provider_label'])}<br><span class='sub'><code>{_esc(item['model'])}</code></span></td>"
+                f"<td class='num'>{pct_cell}</td>"
+                f"<td class='num'>{raw_cell}</td>"
+                f"<td class='num'>{jobs_cell}</td>"
+                f"<td>{_esc(fit_txt)}</td></tr>"
+            )
+        fc_table = (
+            "<div class='table-wrap'><table class='fc-table'><thead><tr>"
+            "<th>Model</th><th class='num'>Share of a session<br><span class='sub'>usual / likely range</span></th>"
+            "<th class='num'>Tokens (total)<br><span class='sub'>usual / likely range</span></th>"
+            "<th class='num'>Past jobs</th><th>Fits now</th>"
+            f"</tr></thead><tbody>{''.join(fc_rows)}</tbody></table></div>"
+            if fc_rows
+            else "<p class='sub'>Not enough finished jobs yet to forecast.</p>"
+        )
+        eff = fc.get("efficiency") or {}
+        eff_rows = []
+        for r in eff.get("rows") or []:
+            eff_lbl = r.get("effort") or "unspecified"
+            if r.get("too_few"):
+                eff_rows.append(
+                    f"<tr><td>{_esc(r['provider_label'])} / <code>{_esc(r['model'])}</code> ({_esc(eff_lbl)})</td>"
+                    f"<td class='num'>{int(r['jobs'])}</td><td colspan='3' class='sub'>too few to judge</td></tr>"
+                )
+                continue
+            tok_s = _fc_tok(r["med_raw_total"]) if r.get("med_raw_total") is not None else "—"
+            pct_s = f"~{_fc_pct(r['med_pct'])}" if r.get("med_pct") is not None else "no %"
+            rev_s = (
+                f"{int(r['clean'])}/{int(r['reviewed'])}" + (" <span class='sub'>(few)</span>" if r.get("review_too_few") else "")
+                if r.get("reviewed")
+                else "—"
+            )
+            eff_rows.append(
+                f"<tr><td>{_esc(r['provider_label'])} / <code>{_esc(r['model'])}</code> ({_esc(eff_lbl)})</td>"
+                f"<td class='num'>{int(r['jobs'])}</td>"
+                f"<td class='num'>{_esc(tok_s)}</td>"
+                f"<td class='num'>{_esc(pct_s)}</td>"
+                f"<td class='num'>{rev_s}</td></tr>"
+            )
+        eff_notes = []
+        for mo in eff.get("model_only_reviews") or []:
+            few_r = " (too few to judge)" if mo.get("too_few") else ""
+            eff_notes.append(
+                f"<p class='sub'>Reviews for {_esc(mo['review_label'])}: effort not recorded, "
+                f"{int(mo['clean'])}/{int(mo['reviewed'])} no fault across <code>{_esc(mo['model'])}</code>{_esc(few_r)}.</p>"
+            )
+        for um in eff.get("unmatched_reviews") or []:
+            eff_notes.append(
+                f"<p class='sub'>Unmatched reviews for {_esc(um['review_label'])}: "
+                f"{int(um['clean'])}/{int(um['reviewed'])} no fault (no unique matching job model).</p>"
+            )
+        eff_table = (
+            "<h3>Past merged/useful jobs</h3>"
+            f"<p class='sub'>{_esc(eff.get('note') or '')}</p>"
+            "<div class='table-wrap'><table><thead><tr>"
+            "<th>Provider / Model (effort)</th><th class='num'>Jobs</th>"
+            "<th class='num'>Usual tokens</th><th class='num'>Usual session share</th>"
+            "<th class='num'>No-fault reviews</th>"
+            f"</tr></thead><tbody>{''.join(eff_rows)}</tbody></table></div>"
+            + "".join(eff_notes)
+            if eff_rows
+            else ""
+        )
+        tr = fc.get("track_record") or {}
+        rec = tr.get("recorded") or {}
+        rep = tr.get("replayed") or {}
+        damaged_li = (
+            f"<li>Warning: {int(rec['damaged_lines'])} unreadable line(s) skipped in <code>forecasts.jsonl</code>.</li>"
+            if rec.get("damaged_lines")
+            else ""
+        )
+
+        def _tr_text(label: str, s: dict[str, Any]) -> str:
+            n = int(s.get("n") or 0)
+            if not n:
+                return f"<li><strong>{_esc(label)}:</strong> no scored forecasts yet.</li>"
+            base = ""
+            if s.get("baseline_miss_factor") is not None:
+                base = (
+                    f" vs plain provider median usually within {s['baseline_miss_factor']:.2f}× "
+                    f"({s['baseline_in_range_pct']:.0f}% in range)"
+                )
+            few = " (too few to judge)" if s.get("too_few") else ""
+            return (
+                f"<li><strong>{_esc(label)}:</strong> {n} jobs, usually within {s['miss_factor']:.2f}×, "
+                f"{s['in_range_pct']:.0f}% inside the likely range (8 in 10 past jobs){_esc(base)}{_esc(few)}.</li>"
+            )
+
+        forecast_html = (
+            "<section id='forecast'>"
+            "<h2>Next-job forecast</h2>"
+            f"<div class='note'><strong>How this is estimated:</strong> {_esc(fc.get('rule_note') or '')} "
+            "What fits now above counts only merged or useful jobs, so job counts and shares can differ here. "
+            "Total tokens are mostly cache reads; session share accounts for cache reads counting less.</div>"
+            + fc_table
+            + eff_table
+            + "<h3>Track record</h3><ul class='compact'>"
+            + _tr_text("Recorded at the time", rec)
+            + damaged_li
+            + _tr_text("Looked at afterwards (rebuilt from dated logs)", rep)
+            + "</ul></section>"
+        )
 
     jc = snapshot.get("job_costs") or {"rows": [], "with_result": 0, "without_result": 0, "running": 0, "uncalibrated": [],
                                       "by_model": [], "by_project": [], "orchestration": []}
@@ -713,8 +843,10 @@ def render_html(snapshot: dict[str, Any], notes_stats: dict[str, int] | None = N
 <section id="plan">
   <h2>What fits now</h2>
   {plan_html}
-  <p class="sub">Estimates from your readings and past finished jobs.</p>
+  <p class="sub">Estimates from your readings and past merged or useful jobs.</p>
 </section>
+
+{forecast_html}
 
 <section id="advice">
   <h2>Do this to use less</h2>
