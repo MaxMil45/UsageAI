@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import io
 import json
 import os
 import subprocess
@@ -9,7 +10,9 @@ import sys
 import tempfile
 import time
 import unittest
+from contextlib import redirect_stderr, redirect_stdout
 from pathlib import Path
+from unittest import mock
 
 from usagenotes.__main__ import main as cli_main
 from usagenotes.compare import (
@@ -17,6 +20,7 @@ from usagenotes.compare import (
     TASK_SET_VERSION,
     _run_with_tree_timeout,
     build_cli_command,
+    compare_main,
     estimate_expected_use,
     load_tasks,
     parse_model_spec,
@@ -48,6 +52,10 @@ p.add_argument("--effort", default=None)
 args = p.parse_args()
 _brief = sys.stdin.buffer.read().decode("utf-8", errors="replace")
 ws = Path(args.workspace)
+import os
+if os.environ.get("FAKE_CALL_LOG"):
+    with open(os.environ["FAKE_CALL_LOG"], "a", encoding="utf-8") as _lf:
+        _lf.write(f"{args.model}\n")
 
 if args.model == "refuse-model":
     print(json.dumps({
@@ -273,6 +281,7 @@ class CompareTests(unittest.TestCase):
                 task_ids=["read-code-answer", "no-change-needed"],
                 repeats=1,
                 seed=7,
+                max_runs=14,
                 do_run=True,
                 fake_cmd=str(fake_py),
                 data_dir=data_dir,
@@ -325,6 +334,7 @@ class CompareTests(unittest.TestCase):
                     task_ids=["read-code-answer"],
                     repeats=1,
                     timeout_seconds=1,
+                    max_runs=1,
                     do_run=True,
                     fake_cmd=str(fake_py),
                     data_dir=data_dir,
@@ -381,6 +391,7 @@ class CompareTests(unittest.TestCase):
                 models=["fake:good-model"],
                 task_ids=["read-code-answer"],
                 repeats=2,
+                max_runs=2,
                 max_allowance_pct=60.0,
                 do_run=True,
                 fake_cmd=str(fake_py),
@@ -435,6 +446,7 @@ class CompareTests(unittest.TestCase):
             res = run_compare(
                 models=["fake:limit-model"],
                 repeats=1,
+                max_runs=1,
                 do_run=True,
                 fake_cmd=str(fake_py),
                 data_dir=root / "data",
@@ -445,6 +457,361 @@ class CompareTests(unittest.TestCase):
             saved = load_readings(root / "data")[0]
             self.assertEqual(saved["session_left"], 0.0)
             self.assertAlmostEqual(saved["session_resets_at"] - saved["at"], 7500, delta=5)
+
+
+class RunCapTests(unittest.TestCase):
+    def _make_fake(self, root: Path) -> Path:
+        fake_py = root / "fake_runner.py"
+        fake_py.write_text(_FAKE_RUNNER_CODE, encoding="utf-8")
+        return fake_py
+
+    def _call_count(self, call_log: Path) -> int:
+        if not call_log.exists():
+            return 0
+        return len([ln for ln in call_log.read_text(encoding="utf-8").splitlines() if ln.strip()])
+
+    def test_constant_reading_requires_cap_and_refuses_bad_values(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            data_dir = root / "data"
+            data_dir.mkdir()
+            fake_py = self._make_fake(root)
+            call_log = root / "calls.log"
+            with mock.patch.dict(os.environ, {"FAKE_CALL_LOG": str(call_log)}):
+                for bad_cap in (None, 0, -1, -5, False, True, 1.5, "2"):
+                    with self.subTest(max_runs=bad_cap):
+                        if call_log.exists():
+                            call_log.unlink()
+                        with self.assertRaises(ValueError) as ctx:
+                            run_compare(
+                                models=["fake:demo-a"],
+                                task_ids=["read-code-answer", "no-change-needed"],
+                                repeats=2,
+                                max_runs=bad_cap,  # type: ignore[arg-type]
+                                do_run=True,
+                                fake_cmd=str(fake_py),
+                                data_dir=data_dir,
+                                allowance_override={"fake": 10.0},
+                            )
+                        msg = str(ctx.exception)
+                        self.assertIn("--max-runs", msg)
+                        self.assertIn("4 runs scheduled", msg)
+                        self.assertEqual(self._call_count(call_log), 0)
+
+                # Singular wording for 1 scheduled run.
+                with self.assertRaises(ValueError) as ctx_one:
+                    run_compare(
+                        models=["fake:demo-a"],
+                        task_ids=["read-code-answer"],
+                        repeats=1,
+                        do_run=True,
+                        fake_cmd=str(fake_py),
+                        data_dir=data_dir,
+                        allowance_override={"fake": 10.0},
+                    )
+                self.assertIn("1 run scheduled", str(ctx_one.exception))
+
+                # Dry run also refuses a non-positive cap.
+                with self.assertRaises(ValueError):
+                    run_compare(
+                        models=["fake:demo-a"],
+                        task_ids=["read-code-answer"],
+                        repeats=1,
+                        max_runs=0,
+                        do_run=False,
+                        fake_cmd=str(fake_py),
+                        data_dir=data_dir,
+                    )
+
+                # CLI also refuses missing, zero, negative, and non-integer caps.
+                for extra_args, expected_rc in (
+                    ([], 1),
+                    (["--max-runs", "0"], 1),
+                    (["--max-runs", "-2"], 1),
+                    (["--max-runs", "abc"], 2),
+                    (["--max-runs", "1.5"], 2),
+                ):
+                    with self.subTest(cli_args=extra_args):
+                        if call_log.exists():
+                            call_log.unlink()
+                        err_buf = io.StringIO()
+                        with redirect_stderr(err_buf):
+                            if expected_rc == 2:
+                                with self.assertRaises(SystemExit) as sysexit:
+                                    compare_main(
+                                        [
+                                            "--models", "fake:demo-a",
+                                            "--tasks", "read-code-answer",
+                                            "--repeats", "4",
+                                            "--run",
+                                            "--fake-cmd", str(fake_py),
+                                            "--data-dir", str(data_dir),
+                                            *extra_args,
+                                        ]
+                                    )
+                                self.assertEqual(sysexit.exception.code, 2)
+                            else:
+                                rc = compare_main(
+                                    [
+                                        "--models", "fake:demo-a",
+                                        "--tasks", "read-code-answer",
+                                        "--repeats", "4",
+                                        "--run",
+                                        "--fake-cmd", str(fake_py),
+                                        "--data-dir", str(data_dir),
+                                        *extra_args,
+                                    ]
+                                )
+                                self.assertEqual(rc, expected_rc)
+                                self.assertIn("--max-runs", err_buf.getvalue())
+                                self.assertIn("4 runs scheduled", err_buf.getvalue())
+                        self.assertEqual(self._call_count(call_log), 0)
+
+    def test_cap_two_and_large_cap_and_dry_run_preview(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            data_dir = root / "data"
+            data_dir.mkdir()
+            fake_py = self._make_fake(root)
+            call_log = root / "calls.log"
+            with mock.patch.dict(os.environ, {"FAKE_CALL_LOG": str(call_log)}):
+                # Dry run needs no cap and starts nothing.
+                out_dry = io.StringIO()
+                with redirect_stdout(out_dry):
+                    dry = run_compare(
+                        models=["fake:demo-a"],
+                        task_ids=["read-code-answer", "no-change-needed"],
+                        repeats=2,
+                        do_run=False,
+                        fake_cmd=str(fake_py),
+                        data_dir=data_dir,
+                    )
+                self.assertEqual(dry["mode"], "dry_run")
+                self.assertEqual(self._call_count(call_log), 0)
+                self.assertIn("--max-runs", out_dry.getvalue())
+
+                # Cap 2 on a 4-run schedule with a constant 10% reading starts exactly 2.
+                out_cap = io.StringIO()
+                with redirect_stdout(out_cap):
+                    res = run_compare(
+                        models=["fake:demo-a"],
+                        task_ids=["read-code-answer", "no-change-needed"],
+                        repeats=2,
+                        max_runs=2,
+                        do_run=True,
+                        fake_cmd=str(fake_py),
+                        data_dir=data_dir,
+                        allowance_override={"fake": 10.0},
+                    )
+                self.assertEqual(res["completed_runs"], 2)
+                self.assertEqual(self._call_count(call_log), 2)
+                self.assertIn("Will start at most 2 runs (4 runs scheduled, --max-runs 2).", out_cap.getvalue())
+                self.assertIn("--max-runs 2", res["stopped_reason"])
+
+                # Very large cap prints the smaller schedule size and runs only the schedule.
+                call_log.unlink()
+                out_big = io.StringIO()
+                with redirect_stdout(out_big):
+                    res_big = run_compare(
+                        models=["fake:demo-a"],
+                        task_ids=["read-code-answer"],
+                        repeats=2,
+                        max_runs=1_000_000,
+                        do_run=True,
+                        fake_cmd=str(fake_py),
+                        data_dir=data_dir,
+                        allowance_override={"fake": 10.0},
+                    )
+                self.assertEqual(res_big["completed_runs"], 2)
+                self.assertEqual(self._call_count(call_log), 2)
+                self.assertIn(
+                    "Will start at most 2 runs (2 runs scheduled, --max-runs 1000000).",
+                    out_big.getvalue(),
+                )
+
+    def test_high_reading_stops_before_cap(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            data_dir = root / "data"
+            data_dir.mkdir()
+            fake_py = self._make_fake(root)
+            call_log = root / "calls.log"
+            with mock.patch.dict(os.environ, {"FAKE_CALL_LOG": str(call_log)}):
+                # High before run 1 -> starts 0.
+                res0 = run_compare(
+                    models=["fake:demo-a"],
+                    task_ids=["read-code-answer"],
+                    repeats=3,
+                    max_runs=3,
+                    max_allowance_pct=60.0,
+                    do_run=True,
+                    fake_cmd=str(fake_py),
+                    data_dir=data_dir,
+                    allowance_override={"fake": 65.0},
+                )
+                self.assertEqual(res0["completed_runs"], 0)
+                self.assertEqual(self._call_count(call_log), 0)
+                self.assertIn("65%", res0["stopped_reason"])
+
+                # Jumps high before run 2 -> stops at 1 even though cap is 3.
+                readings = iter([10.0, 62.0])
+                with mock.patch("usagenotes.compare._read_allowance_pct", side_effect=lambda *a, **kw: next(readings)):
+                    res1 = run_compare(
+                        models=["fake:demo-a"],
+                        task_ids=["read-code-answer"],
+                        repeats=3,
+                        max_runs=3,
+                        max_allowance_pct=60.0,
+                        do_run=True,
+                        fake_cmd=str(fake_py),
+                        data_dir=data_dir,
+                    )
+                self.assertEqual(res1["completed_runs"], 1)
+                self.assertEqual(self._call_count(call_log), 1)
+                self.assertIn("62%", res1["stopped_reason"])
+
+    def test_resumed_run_and_old_records(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            data_dir = root / "data"
+            results_path = data_dir / "compare" / "results.jsonl"
+            results_path.parent.mkdir(parents=True)
+            old_record = {
+                "run_id": "20250101T000000Z",
+                "timestamp": "2025-01-01T00:00:00Z",
+                "task_set_version": "1.0.0",
+                "cli_version": "old-cli-0.9",
+                "provider": "fake",
+                "model": "demo-old",
+                "effort": "low",
+                "task_id": "read-code-answer",
+                "repeat": 1,
+                "elapsed_seconds": 1.2,
+                "tokens": {"input": 100, "cache_read": 0, "cache_write": 0, "output": 20},
+                "checks_passed": 3,
+                "checks_total": 3,
+                "outcome": "ok",
+            }
+            results_path.write_text(json.dumps(old_record) + "\n", encoding="utf-8")
+            fake_py = self._make_fake(root)
+            call_log = root / "calls.log"
+            with mock.patch.dict(os.environ, {"FAKE_CALL_LOG": str(call_log)}):
+                # Resuming without a cap still starts nothing and preserves the old record.
+                with self.assertRaises(ValueError):
+                    run_compare(
+                        models=["fake:demo-a"],
+                        task_ids=["read-code-answer"],
+                        repeats=3,
+                        do_run=True,
+                        fake_cmd=str(fake_py),
+                        data_dir=data_dir,
+                        allowance_override={"fake": 10.0},
+                    )
+                self.assertEqual(self._call_count(call_log), 0)
+
+                # Resuming with --max-runs 2 runs 2 new jobs and keeps the old record intact.
+                res = run_compare(
+                    models=["fake:demo-a"],
+                    task_ids=["read-code-answer"],
+                    repeats=3,
+                    max_runs=2,
+                    do_run=True,
+                    fake_cmd=str(fake_py),
+                    data_dir=data_dir,
+                    allowance_override={"fake": 10.0},
+                )
+                self.assertEqual(res["completed_runs"], 2)
+                self.assertEqual(self._call_count(call_log), 2)
+                lines = [ln for ln in results_path.read_text(encoding="utf-8").splitlines() if ln.strip()]
+                self.assertEqual(len(lines), 3)
+                parsed_old = json.loads(lines[0])
+                self.assertEqual(parsed_old["model"], "demo-old")
+                report_html = Path(res["report_path"]).read_text(encoding="utf-8")
+                self.assertIn("demo-old", report_html)
+                self.assertIn("demo-a", report_html)
+                self.assertIn("Multiple versions found", report_html)
+
+    def test_empty_schedule_and_interrupted_run(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            data_dir = root / "data"
+            data_dir.mkdir()
+            fake_py = self._make_fake(root)
+            call_log = root / "calls.log"
+            with mock.patch.dict(os.environ, {"FAKE_CALL_LOG": str(call_log)}):
+                # Empty schedule without cap is refused.
+                with self.assertRaises(ValueError) as ctx:
+                    run_compare(
+                        models=["fake:demo-a"],
+                        task_ids=["read-code-answer"],
+                        repeats=0,
+                        do_run=True,
+                        fake_cmd=str(fake_py),
+                        data_dir=data_dir,
+                        allowance_override={"fake": 10.0},
+                    )
+                self.assertIn("0 runs scheduled", str(ctx.exception))
+
+                # Empty schedule with positive cap prints 0 and starts nothing.
+                out_empty = io.StringIO()
+                with redirect_stdout(out_empty):
+                    res_empty = run_compare(
+                        models=["fake:demo-a"],
+                        task_ids=["read-code-answer"],
+                        repeats=0,
+                        max_runs=2,
+                        do_run=True,
+                        fake_cmd=str(fake_py),
+                        data_dir=data_dir,
+                        allowance_override={"fake": 10.0},
+                    )
+                self.assertEqual(res_empty["completed_runs"], 0)
+                self.assertEqual(self._call_count(call_log), 0)
+                self.assertIn("Will start at most 0 runs (0 runs scheduled, --max-runs 2).", out_empty.getvalue())
+
+                # Interrupted run keeps finished records on disk.
+                from usagenotes import compare as compare_mod
+                real_single = compare_mod._run_single_task
+                seen = 0
+
+                def flaky_single(**kwargs):
+                    nonlocal seen
+                    seen += 1
+                    if seen == 2:
+                        raise KeyboardInterrupt
+                    return real_single(**kwargs)
+
+                with mock.patch("usagenotes.compare._run_single_task", side_effect=flaky_single):
+                    with self.assertRaises(KeyboardInterrupt):
+                        run_compare(
+                            models=["fake:demo-a"],
+                            task_ids=["read-code-answer"],
+                            repeats=3,
+                            max_runs=3,
+                            do_run=True,
+                            fake_cmd=str(fake_py),
+                            data_dir=data_dir,
+                            allowance_override={"fake": 10.0},
+                        )
+                results_path = data_dir / "compare" / "results.jsonl"
+                saved = [ln for ln in results_path.read_text(encoding="utf-8").splitlines() if ln.strip()]
+                self.assertEqual(len(saved), 1)
+                self.assertEqual(self._call_count(call_log), 1)
+
+                # Running again after interruption appends cleanly with a cap.
+                res_after = run_compare(
+                    models=["fake:demo-a"],
+                    task_ids=["read-code-answer"],
+                    repeats=2,
+                    max_runs=1,
+                    do_run=True,
+                    fake_cmd=str(fake_py),
+                    data_dir=data_dir,
+                    allowance_override={"fake": 10.0},
+                )
+                self.assertEqual(res_after["completed_runs"], 1)
+                saved_after = [ln for ln in results_path.read_text(encoding="utf-8").splitlines() if ln.strip()]
+                self.assertEqual(len(saved_after), 2)
 
 
 class ReadingTests(unittest.TestCase):

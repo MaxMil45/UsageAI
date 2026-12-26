@@ -235,7 +235,7 @@ def render_compare_html(
 
     group_html: list[str] = []
     if not groups:
-        group_html.append("<section><p class='sub'>No comparison runs recorded yet. Dry-run is the default; use <code>python -m usagenotes compare --run</code> to run tests.</p></section>")
+        group_html.append("<section><p class='sub'>No comparison runs recorded yet. Dry-run is the default; use <code>python -m usagenotes compare --run --max-runs &lt;N&gt;</code> to run tests.</p></section>")
 
     if len(groups) > 1:
         group_html.append(
