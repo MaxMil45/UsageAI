@@ -170,7 +170,7 @@ class ForecastEdgeCaseTests(unittest.TestCase):
         self.assertIsNone(fc["pct_med"])
         self.assertEqual(fc["fit"]["status"], "unknown")
         text = "\n".join(forecast_lines(report))
-        self.assertIn("no session % yet", text)
+        self.assertIn("no reading to calibrate from yet", text)
 
     def test_overlapping_jobs_never_leak_into_each_other(self) -> None:
         # j_a starts at t=0, ends at t=100; j_b starts at t=50, ends at t=80 (overlaps j_a!).
@@ -263,9 +263,11 @@ class ForecastEdgeCaseTests(unittest.TestCase):
         # Weighted (default claude_weight=1.0): (100k + 0.1*5M + 5*10k) / 1e6 = 0.65
         self.assertAlmostEqual(fc["med_units"], 0.65, places=3)
         text = "\n".join(forecast_lines(build_forecast_report(jobs, {}, [], [], self.data, NOW)))
-        self.assertIn("Weighted units", text)
-        self.assertIn("Raw tokens", text)
+        self.assertIn("Share of a session", text)
+        self.assertIn("Tokens (all types summed)", text)
         self.assertIn("cache read", text)
+        self.assertNotIn("Weighted units", text)
+        self.assertNotIn("10-90%", text)
 
     def test_efficiency_honest_review_matching(self) -> None:
         jobs = (
@@ -305,20 +307,78 @@ class ForecastEdgeCaseTests(unittest.TestCase):
         snap["plan"] = build_plan(snap, {"claude": ([], [])}, NOW, 90.0)
         m = snap["plan"][0]["models"][0]
         self.assertTrue(m["has_job_spread"])
-        # p10 of (2,5,10,15,20) = 3.2, p90 = 18.0; room = 40 -> few=2, many=12.
-        self.assertEqual((m["few"], m["many"]), (2, 12))
+        # p10 of (2,5,10,15,20) = 3.2, median = 10.0, p90 = 18.0; room = 40 -> usual=4, few=2, many=12.
+        self.assertEqual((m["usual"], m["few"], m["many"]), (4, 2, 12))
         text = "\n".join(plan_lines(snap))
-        self.assertIn("jobs vary", text)
-        self.assertIn("median 10%", text)
-        self.assertIn("room for 2 to 12 more jobs", text)
+        self.assertIn("usual 10%", text)
+        self.assertIn("most jobs", text)
+        self.assertIn("merged/useful jobs", text)
+        self.assertIn("room for about 4 usual jobs (range 2 to 12)", text)
+
+        # Wide spread where cheap jobs would otherwise suggest a misleadingly high "up to 15":
+        # median 28% in 70% room -> leads with "about 2 usual jobs (range 0 to 14)".
+        wide_rows = [
+            {"provider": "claude", "model": "m1", "finished": True, "has_result": True, "project": "P",
+             "date": dt.datetime.fromtimestamp(NOW - DAY).strftime("%Y-%m-%d"), "share": (v, v)}
+            for v in (4.0, 6.0, 28.0, 80.0, 120.0)
+        ]
+        snap["now"]["readings"]["claude"]["used_pct"] = 20.0
+        snap["job_costs"]["rows"] = wide_rows
+        snap["plan"] = build_plan(snap, {"claude": ([], [])}, NOW, 90.0)
+        wide_text = "\n".join(plan_lines(snap))
+        self.assertIn("room for about 2 usual jobs (range 0 to", wide_text)
+        self.assertNotIn("room for up to", wide_text)
 
         # Legacy snapshot with only 1 row in `rows` falls back honestly to calibration range label.
         snap["job_costs"]["rows"] = rows[:1]
         snap["plan"] = build_plan(snap, {"claude": ([], [])}, NOW, 90.0)
         m_leg = snap["plan"][0]["models"][0]
         self.assertFalse(m_leg["has_job_spread"])
-        self.assertIn("median job", "\n".join(plan_lines(snap)))
+        self.assertIsNone(m_leg["usual"])
+        self.assertIn("usual job", "\n".join(plan_lines(snap)))
         self.assertIn("calibration range only", "\n".join(plan_lines(snap)))
+
+    def test_outlier_calibration_does_not_hide_fast_drop_or_stop_limit(self) -> None:
+        # Even with one wildly outlying calibration reading, fast drop and saved stop limit still trigger.
+        readings = [
+            {"provider": "gemini", "at": NOW - 900, "source": "t3", "session_left": 85.0,
+             "session_resets_at": NOW + 3 * HOUR, "units": 10_000_000.0},
+            {"provider": "gemini", "at": NOW - 60, "source": "t3", "session_left": 35.0,
+             "session_resets_at": NOW + 3 * HOUR, "units": 200_000.0},
+        ]
+        jobs = [
+            _job(f"g{i}", provider="antigravity", model="gemini-demo-1", inp=100_000, cr=1_000_000, cc=0, out=20_000,
+                 start=NOW - (20 - i) * HOUR, end=NOW - (19 - i) * HOUR)
+            for i in range(5)
+        ]
+        rows = [
+            {"provider": "antigravity", "model": "gemini-demo-1", "finished": True, "has_result": True,
+             "project": "P", "job_id": f"g{i}", "date": dt.datetime.fromtimestamp(NOW - DAY).strftime("%Y-%m-%d"),
+             "share": (10.0, 20.0)}
+            for i in range(5)
+        ]
+        snap = {
+            "now": {"readings": {"claude": None, "codex": None,
+                                 "gemini": {"used_pct": 65.0, "week_left": 70.0, "week_resets_at": NOW + 3 * DAY,
+                                            "week_at": NOW, "resets_at": NOW + 3 * HOUR, "age_seconds": 60.0}}},
+            "job_costs": {"rows": rows, "by_model": [{"provider": "antigravity", "name": "gemini-demo-1", "jobs": 5, "low": 10.0, "high": 20.0}]},
+            "jobs": jobs,
+            "actions": {"available": False}, "reviews": {"ask": []},
+        }
+        snap["plan"] = build_plan(
+            snap,
+            {"claude": ([], []), "codex": ([], []), "gemini": (readings, [])},
+            NOW,
+            90.0,
+            provider_notes={"gemini": {"note": "Stop early", "stop_at": 60.0}},
+            history={"claude": [], "codex": [], "gemini": readings},
+        )
+        p = snap["plan"][0]
+        self.assertIsNotNone(p["fast_drop"])
+        self.assertEqual(p["room_pct"], 0.0)
+        text = "\n".join(plan_lines(snap))
+        self.assertIn("Fast drop:", text)
+        self.assertIn("Start nothing here: the session limit is too close.", text)
 
     def test_html_report_renders_forecast_section_and_escapes(self) -> None:
         jobs = [_job(f"j{i}", model="model-<script>", start=NOW - (20 - i) * HOUR, end=NOW - (19 - i) * HOUR) for i in range(5)]
@@ -353,6 +413,11 @@ class ForecastEdgeCaseTests(unittest.TestCase):
         html = render_html(snap)
         self.assertIn("id='forecast'", html)
         self.assertIn("Next-job forecast", html)
+        self.assertIn("Share of a session", html)
+        self.assertIn("Tokens (total)", html)
+        self.assertNotIn("Med. wtd units", html)
+        self.assertNotIn("Weighted units", html)
+        self.assertNotIn("10–90%", html)
         self.assertNotIn("<script>", html)
         self.assertIn("model-&lt;script&gt;", html)
 

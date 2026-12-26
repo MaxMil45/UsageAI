@@ -7,7 +7,7 @@ from pathlib import Path
 from typing import Any
 
 from .actions import MIN_CHATS as ACTION_MIN_CHATS, advice as action_advice
-from .forecast import _fmt_pct as _fc_pct, _fmt_tok as _fc_tok, _fmt_units as _fc_units
+from .forecast import _fmt_pct as _fc_pct, _fmt_tok as _fc_tok
 from .insights import fmt_share, job_cost_lines, warning_lines
 from .plan import PACE, STOP_AT, UNKNOWN, _fmt_pct, count_text, fast_drop_text, model_range_text
 
@@ -440,27 +440,22 @@ def render_html(snapshot: dict[str, Any], notes_stats: dict[str, int] | None = N
                 if raw
                 else "—"
             )
-            w_cell = (
-                f"{_fc_units(item['med_units'])}<br><span class='sub'>{_fc_units(item['low_units'])}–{_fc_units(item['high_units'])}</span>"
-            )
             fit_txt = (item.get("fit") or {}).get("text") or ""
             jobs_cell = str(int(item["n_past"]))
             if item.get("basis") == "provider_fallback":
                 jobs_cell += f"<br><span class='sub'>fallback ({int(item.get('n_model') or 0)} own)</span>"
             fc_rows.append(
                 f"<tr><td>{_esc(item['provider_label'])}<br><span class='sub'><code>{_esc(item['model'])}</code></span></td>"
-                f"<td class='num'>{w_cell}</td>"
-                f"<td class='num'>{raw_cell}</td>"
                 f"<td class='num'>{pct_cell}</td>"
+                f"<td class='num'>{raw_cell}</td>"
                 f"<td class='num'>{jobs_cell}</td>"
                 f"<td>{_esc(fit_txt)}</td></tr>"
             )
         fc_table = (
             "<div class='table-wrap'><table class='fc-table'><thead><tr>"
-            "<th>Model</th><th class='num'>Weighted units<br><span class='sub'>usual / 10–90%</span></th>"
-            "<th class='num'>Raw tokens<br><span class='sub'>usual / 10–90%</span></th>"
-            "<th class='num'>Session % (est.)<br><span class='sub'>usual / 10–90%</span></th>"
-            "<th class='num'>Jobs</th><th>Fits now</th>"
+            "<th>Model</th><th class='num'>Share of a session<br><span class='sub'>usual / likely range</span></th>"
+            "<th class='num'>Tokens (total)<br><span class='sub'>usual / likely range</span></th>"
+            "<th class='num'>Past jobs</th><th>Fits now</th>"
             f"</tr></thead><tbody>{''.join(fc_rows)}</tbody></table></div>"
             if fc_rows
             else "<p class='sub'>Not enough finished jobs yet to forecast.</p>"
@@ -475,6 +470,7 @@ def render_html(snapshot: dict[str, Any], notes_stats: dict[str, int] | None = N
                     f"<td class='num'>{int(r['jobs'])}</td><td colspan='3' class='sub'>too few to judge</td></tr>"
                 )
                 continue
+            tok_s = _fc_tok(r["med_raw_total"]) if r.get("med_raw_total") is not None else "—"
             pct_s = f"~{_fc_pct(r['med_pct'])}" if r.get("med_pct") is not None else "no %"
             rev_s = (
                 f"{int(r['clean'])}/{int(r['reviewed'])}" + (" <span class='sub'>(few)</span>" if r.get("review_too_few") else "")
@@ -484,7 +480,7 @@ def render_html(snapshot: dict[str, Any], notes_stats: dict[str, int] | None = N
             eff_rows.append(
                 f"<tr><td>{_esc(r['provider_label'])} / <code>{_esc(r['model'])}</code> ({_esc(eff_lbl)})</td>"
                 f"<td class='num'>{int(r['jobs'])}</td>"
-                f"<td class='num'>{_fc_units(r['med_units'])}</td>"
+                f"<td class='num'>{_esc(tok_s)}</td>"
                 f"<td class='num'>{_esc(pct_s)}</td>"
                 f"<td class='num'>{rev_s}</td></tr>"
             )
@@ -505,7 +501,7 @@ def render_html(snapshot: dict[str, Any], notes_stats: dict[str, int] | None = N
             f"<p class='sub'>{_esc(eff.get('note') or '')}</p>"
             "<div class='table-wrap'><table><thead><tr>"
             "<th>Provider / Model (effort)</th><th class='num'>Jobs</th>"
-            "<th class='num'>Med. wtd units</th><th class='num'>Med. session %</th>"
+            "<th class='num'>Usual tokens</th><th class='num'>Usual session share</th>"
             "<th class='num'>No-fault reviews</th>"
             f"</tr></thead><tbody>{''.join(eff_rows)}</tbody></table></div>"
             + "".join(eff_notes)
@@ -534,15 +530,15 @@ def render_html(snapshot: dict[str, Any], notes_stats: dict[str, int] | None = N
             few = " (too few to judge)" if s.get("too_few") else ""
             return (
                 f"<li><strong>{_esc(label)}:</strong> {n} jobs, usually within {s['miss_factor']:.2f}×, "
-                f"{s['in_range_pct']:.0f}% inside the 10–90% range{_esc(base)}{_esc(few)}.</li>"
+                f"{s['in_range_pct']:.0f}% inside the likely range (8 in 10 past jobs){_esc(base)}{_esc(few)}.</li>"
             )
 
         forecast_html = (
             "<section id='forecast'>"
             "<h2>Next-job forecast</h2>"
             f"<div class='note'><strong>How this is estimated:</strong> {_esc(fc.get('rule_note') or '')} "
-            "Weighted units are kept separate from raw tokens (which are mostly cache reads). "
-            "Never compare weighted units across providers.</div>"
+            "What fits now above counts only merged or useful jobs, so job counts and shares can differ here. "
+            "Total tokens are mostly cache reads; session share accounts for cache reads counting less.</div>"
             + fc_table
             + eff_table
             + "<h3>Track record</h3><ul class='compact'>"
@@ -847,7 +843,7 @@ def render_html(snapshot: dict[str, Any], notes_stats: dict[str, int] | None = N
 <section id="plan">
   <h2>What fits now</h2>
   {plan_html}
-  <p class="sub">Estimates from your readings and past finished jobs.</p>
+  <p class="sub">Estimates from your readings and past merged or useful jobs.</p>
 </section>
 
 {forecast_html}

@@ -350,10 +350,10 @@ def model_range_text(m: dict[str, Any]) -> str:
     """Honest plain-English description of the range backing `count_text(m)`."""
     if m.get("has_job_spread") and m.get("median") is not None:
         return (
-            f"jobs vary {fmt_share(m['low'], m['high'])}, "
-            f"median {_fmt_pct(float(m['median']))}%, from {m['jobs']} jobs"
+            f"usual {_fmt_pct(float(m['median']))}%, "
+            f"most jobs {fmt_share(m['low'], m['high'])}, from {m['jobs']} merged/useful jobs"
         )
-    return f"median job {fmt_share(m['low'], m['high'])}, calibration range only, from {m['jobs']} jobs"
+    return f"usual job {fmt_share(m['low'], m['high'])}, calibration range only, from {m['jobs']} merged/useful jobs"
 
 
 def build_plan(
@@ -466,10 +466,16 @@ def build_plan(
                 rng_low, rng_high, med_share, has_spread = _model_spread(m, shares_list)
                 few = math.floor(max(0.0, room - busy[1]) / rng_high)
                 many = math.floor(max(0.0, room - busy[0]) / rng_low)
+                usual = (
+                    math.floor(max(0.0, room - busy[1]) / med_share)
+                    if (has_spread and med_share is not None and med_share > 0)
+                    else None
+                )
                 models.append({
                     "name": name,
                     "few": few,
                     "many": many,
+                    "usual": usual,
                     "low": rng_low,
                     "high": rng_high,
                     "median": med_share,
@@ -508,9 +514,13 @@ def count_text(m: dict[str, Any]) -> str:
     if not m["many"]:
         return "no room for a usual job"
     if m["few"] == m["many"]:
-        n = str(m["few"])
-    else:
-        n = f"{m['few']} to {m['many']}" if m["few"] else f"up to {m['many']}"
+        return f"room for {m['few']} more job{'' if m['few'] == 1 else 's'}"
+    usual = m.get("usual")
+    if usual is not None:
+        if usual == 0:
+            return f"no room for a usual job (only small ones, up to {m['many']})"
+        return f"room for about {usual} usual job{'' if usual == 1 else 's'} (range {m['few']} to {m['many']})"
+    n = f"{m['few']} to {m['many']}" if m["few"] else f"up to {m['many']}"
     return f"room for {n} more job{'' if m['many'] == 1 else 's'}"
 
 

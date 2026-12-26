@@ -35,9 +35,10 @@ MIN_TRACK_RECORD = 10  # fewer scored forecasts than this say little
 FINISHED_GAP_SECONDS = 30 * 60  # matches analyze.py
 RULE_NAME = "model"
 RULE_NOTE = (
-    "Uses earlier finished jobs for the same model (falls back to all models for "
-    "that provider when fewer than 5 exist). Splitting by project, effort, or "
-    "title did not beat this simpler rule on later jobs in backtesting."
+    "Uses all earlier finished jobs for the same model (not only merged/useful ones; "
+    "falls back to all models for that provider when fewer than 5 exist). "
+    "The likely range covers 8 in 10 past jobs, leaving out the smallest and largest tenth. "
+    "Splitting by project, effort, or title did not beat this simpler rule on later jobs in backtesting."
 )
 
 # Canonical mapping between job["provider"] and reading/plan provider keys.
@@ -371,7 +372,7 @@ def forecast_for_model(
     if model_norm and len(model_hist) >= MIN_GROUP:
         chosen = model_hist
         basis = "model"
-        basis_text = f"{len(model_hist)} earlier finished jobs for this model"
+        basis_text = f"{len(model_hist)} earlier finished jobs for this model (all finished jobs, not only merged/useful ones)"
     elif len(prov_hist) >= MIN_GROUP:
         chosen = prov_hist
         basis = "provider_fallback"
@@ -571,8 +572,8 @@ def build_efficiency(
         "unmatched_reviews": unmatched_revs,
         "note": (
             "Models got different jobs, so this does not name a best model. "
-            "Weighted units differ by provider and cannot be compared directly; "
-            "percent of a session (where calibrated) is an estimate."
+            "Total tokens are mostly cache reads; share of a session (where calibrated) "
+            "is an estimate from your readings."
         ),
     }
 
@@ -928,13 +929,13 @@ def _track_line(label: str, s: dict[str, Any]) -> str:
         )
     return (
         f"  {label}: {n} jobs, usually within {s['miss_factor']:.2f} times, "
-        f"{s['in_range_pct']:.0f}% inside the 10-90% range{base}{caution}."
+        f"{s['in_range_pct']:.0f}% inside the likely range (8 in 10 past jobs){base}{caution}."
     )
 
 
 def forecast_lines(data: dict[str, Any]) -> list[str]:
     out = [
-        "Forecast for the next job (estimates; raw tokens and weighted units kept separate)",
+        "Forecast for the next job (estimates; session share accounts for cache reads counting less than new text)",
         f"  Rule: {data['rule_note']}",
     ]
     if data.get("orchestration_excluded"):
@@ -951,21 +952,19 @@ def forecast_lines(data: dict[str, Any]) -> list[str]:
             if f["too_few"]:
                 out.append(f"  Too few finished jobs to forecast ({f['basis_text']}).")
                 continue
-            pct_txt = ""
             if f["calibrated"] and f["pct_med"] is not None:
-                pct_txt = f" (~{_fmt_pct(f['pct_med'])} of a session, range {_fmt_pct(f['pct_low'])} to {_fmt_pct(f['pct_high'])})"
+                out.append(
+                    f"  Share of a session (est.): usually ~{_fmt_pct(f['pct_med'])}, "
+                    f"likely range {_fmt_pct(f['pct_low'])} to {_fmt_pct(f['pct_high'])}"
+                )
             else:
-                pct_txt = " (no session % yet: no reading to calibrate from)"
-            out.append(
-                f"  Weighted units ({f['unit_label']}): should be {_fmt_units(f['med_units'])}, "
-                f"could be {_fmt_units(f['low_units'])}-{_fmt_units(f['high_units'])}{pct_txt}"
-            )
+                out.append("  Share of a session: no reading to calibrate from yet")
             raw = f.get("raw")
             if raw:
                 out.append(
-                    f"  Raw tokens (all types summed): should be {_fmt_tok(raw['median_total'])}, "
-                    f"could be {_fmt_tok(raw['low_total'])}-{_fmt_tok(raw['high_total'])} "
-                    f"(median split: {_fmt_tok(raw['median_input'])} in, "
+                    f"  Tokens (all types summed): usually {_fmt_tok(raw['median_total'])}, "
+                    f"likely range {_fmt_tok(raw['low_total'])}-{_fmt_tok(raw['high_total'])} "
+                    f"(typical split: {_fmt_tok(raw['median_input'])} in, "
                     f"{_fmt_tok(raw['median_cache_read'])} cache read, "
                     f"{_fmt_tok(raw['median_cache_write'])} cache write, "
                     f"{_fmt_tok(raw['median_output'])} out)"
@@ -990,6 +989,7 @@ def forecast_lines(data: dict[str, Any]) -> list[str]:
             if r["too_few"]:
                 out.append(f"  {r['provider_label']} / {r['model']} ({eff_lbl}): {r['jobs']} jobs — too few to judge.")
                 continue
+            tok_s = f"{_fmt_tok(r['med_raw_total'])} tokens" if r.get("med_raw_total") is not None else "no token count"
             pct_s = f"~{_fmt_pct(r['med_pct'])} of a session (est.)" if r["med_pct"] is not None else "no session % yet"
             rev_s = ""
             if r["reviewed"] > 0:
@@ -997,7 +997,7 @@ def forecast_lines(data: dict[str, Any]) -> list[str]:
                 rev_s = f"; reviews: {r['clean']}/{r['reviewed']} no fault{few_r}"
             out.append(
                 f"  {r['provider_label']} / {r['model']} ({eff_lbl}): {r['jobs']} jobs, "
-                f"median {_fmt_units(r['med_units'])} {r['unit_label']}, {pct_s}{rev_s}"
+                f"usually {tok_s}, {pct_s}{rev_s}"
             )
         for mo in eff.get("model_only_reviews") or []:
             few_r = " (too few to judge)" if mo["too_few"] else ""
