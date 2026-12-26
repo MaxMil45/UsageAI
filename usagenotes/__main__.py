@@ -11,6 +11,7 @@ import webbrowser
 from pathlib import Path
 from typing import Any
 
+from .accuracy import PROVIDERS, codex_checks, recorded_line
 from .actions import action_lines, advice, load_actions, load_gemini_actions
 from .analyze import build_snapshot, exportable_job_record
 from .cache import atomic_write_json, atomic_write_text, load_cache, save_cache
@@ -24,7 +25,9 @@ from .readings import (
     claude_steps,
     codex_steps,
     gemini_steps,
+    load_readings,
     parse_duration,
+    save_display,
     record_readings,
     sync_claude,
     sync_gemini,
@@ -218,6 +221,9 @@ def load_snapshot(
     gemini_data = load_antigravity_data(args.t3_dir, now, lookback_days=args.days)
     t3_meta = load_t3_metadata(args.t3_dir)
     save_cache(cache_path, cache)
+    checks = [r for r in codex_checks(codex_data) if r["at"] <= now]
+    if checks:
+        record_readings(args.data_dir, "codex", checks, codex_steps(codex_data))
     sync_claude(args.data_dir, claude_data)
     sync_gemini(args.data_dir, args.gemini_dir, gemini_data, now)
     for provider, data, steps_of in (
@@ -245,6 +251,10 @@ def load_snapshot(
         lookback_days=args.days,
         t3_meta=t3_meta,
     )
+    archive = load_readings(args.data_dir)
+    sessions = [row for row in snapshot["now"]["allowance"] if row["label"].endswith("5 hours")]
+    for provider, row in zip(PROVIDERS, sessions):
+        row["detail"].append(recorded_line(archive, provider, now))
     if include_reviews:
         snapshot["reviews"] = summarize(load_reviews(args.data_dir))
     snapshot["actions"] = load_actions(args.claude_dir, args.data_dir, now, args.days)
@@ -346,6 +356,7 @@ def main(argv: list[str] | None = None) -> int:
         else update_notes(args.data_dir, snapshot["jobs"], gh_status=str(merged_prs.get("status") or "ok"))
     )
     report_path = write_report(args.data_dir, snapshot, notes_stats)
+    save_display(args.data_dir, snapshot["now"]["readings"], now if args.now else time.time())
     elapsed = time.perf_counter() - t0
 
     if args.json:

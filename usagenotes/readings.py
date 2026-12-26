@@ -13,6 +13,8 @@ import statistics
 from pathlib import Path
 from typing import Any, Iterable
 
+from .cache import atomic_write_json, atomic_write_text
+
 HOUR = 3600
 WINDOW = 5 * HOUR  # assumed session length
 MIN_LIMIT_WAIT = 10 * 60  # shorter waits are brief capacity throttles, not an allowance limit
@@ -214,23 +216,56 @@ def limit_hit(provider: str, at: float, resets_at: float | None, source: str) ->
     return {"provider": provider, "at": at, "source": source, "session_left": 0.0, "session_resets_at": resets_at}
 
 
+def save_display(data_dir: Path, states: dict, now: float) -> None:
+    """Freeze the displayed session figure and its baseline before the next check."""
+    shown = {}
+    for provider, state in states.items():
+        if not state or state["since_pct"] is None or state["session_left"] is None:
+            continue
+        reset = state["session_resets_at"]
+        if reset and reset > now:
+            shown[provider] = {
+                "shown_at": now, "used": round(min(100, state["used_pct"])),
+                "at": state["at"], "session_left": state["session_left"],
+                "session_resets_at": reset, "provider": provider,
+            }
+    atomic_write_json(data_dir / "display.json", shown)
+
+
+def _last_display(data_dir: Path, provider: str) -> dict | None:
+    try:
+        saved = json.loads((data_dir / "display.json").read_text(encoding="utf-8")).get(provider)
+        if isinstance(saved, dict) and isinstance(saved.get("shown_at"), (int, float)):
+            return saved
+        return None
+    except (OSError, ValueError, AttributeError):
+        return None
+
+
+def _identity(r: dict) -> tuple:
+    return (r.get("source"), r["at"], r.get("session_left"), r.get("session_resets_at"),
+            r.get("week_left"), r.get("week_resets_at"))
+
+
 def record_readings(
     data_dir: Path, provider: str, new: Iterable[dict[str, Any]], steps: Steps
 ) -> list[dict[str, Any]]:
-    """Store new readings and the units used in each one's session up to that moment.
-
-    Logged hits already stored are skipped, and a T3 Code reading replaces the last one of
-    the same session. Returns this provider's readings.
-    """
+    """Archive distinct checks, returning the original calibration sample only."""
     readings = load_readings(data_dir)
+    shown = _last_display(data_dir, provider)
+    seen = {_identity(r) for r in readings if r["provider"] == provider}
     for item in new:
-        if item["source"] == "t3":
-            readings = [r for r in readings if not _replaced_by(r, item)]
-            readings.append(dict(item))
+        if item["source"] in (*_EXACT, "meter"):
+            identity = _identity(item)
+            if identity in seen:
+                continue
+            seen.add(identity)
+            before = shown if shown and shown["shown_at"] < item["at"] else None
+            readings.append(dict(item, shown=before))
             continue
         key = item.get("session_resets_at") or item["at"]
-        if item["source"] != "manual" and any(
-            r["provider"] == provider
+        if any(
+            r["provider"] == provider and r.get("source") != "meter"
             and r.get("session_left") == 0
             and abs((r.get("session_resets_at") or r["at"]) - key) < SAME_HIT
             for r in readings
@@ -238,9 +273,17 @@ def record_readings(
             continue
         readings.append(dict(item))
     readings.sort(key=lambda r: r["at"])
-    previous_reset: float | None = None
+    # Keep historical checks out of calibration. The live Codex meter is added by analyze_now.
+    active = []
     for r in readings:
-        if r["provider"] != provider or r.get("session_left") is None:
+        if r["provider"] != provider or r.get("source") == "meter":
+            continue
+        if r.get("source") == "t3":
+            active = [old for old in active if not _replaced_by(old, r)]
+        active.append(r)
+    previous_reset: float | None = None
+    for r in active:
+        if r.get("session_left") is None:
             continue
         reset = r.get("session_resets_at")
         since = (reset or r["at"]) - WINDOW
@@ -252,11 +295,8 @@ def record_readings(
             r["units"] = round(used, 1)
         previous_reset = reset or previous_reset
     if readings:
-        data_dir.mkdir(parents=True, exist_ok=True)
-        (data_dir / "readings.jsonl").write_text(
-            "".join(json.dumps(r) + "\n" for r in readings), encoding="utf-8"
-        )
-    return [r for r in readings if r["provider"] == provider]
+        atomic_write_text(data_dir / "readings.jsonl", "".join(json.dumps(r) + "\n" for r in readings))
+    return active
 
 
 def sync_t3(data_dir: Path, t3_dir: Path, provider: str, steps: Steps, now: float) -> list[dict[str, Any]]:

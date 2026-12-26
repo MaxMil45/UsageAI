@@ -81,12 +81,12 @@ class T3Readings(unittest.TestCase):
         self.save(used=0, reset=None)
         self.assertEqual(read_t3_reading(self.t3, "claude", NOW)["session_left"], 100)
 
-    def test_one_reading_is_kept_per_session(self):
+    def test_every_check_is_kept_once_but_only_latest_per_session_calibrates(self):
         for i, used in enumerate((10, 20, 30)):
             self.save(used=used, at=NOW + i * 60, reset=NOW + 2 * HOUR + i)
             self.sync(now=NOW + i * 60)
             self.sync(now=NOW + i * 60)
-        self.assertEqual([r["session_left"] for r in load_readings(self.data)], [70])
+        self.assertEqual([r["session_left"] for r in load_readings(self.data)], [90, 80, 70])
         self.save(used=5, at=NOW + 3 * HOUR, reset=NOW + 7 * HOUR)
         self.assertEqual(len(self.sync(now=NOW + 3 * HOUR)), 2)
 

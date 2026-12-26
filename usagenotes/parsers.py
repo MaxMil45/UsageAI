@@ -777,7 +777,7 @@ def load_codex_data(
     for k in stale_codex:
         del cache["files"][k]
 
-    # Pick newest rate_limits by file mtime (matching usage.py's newest-log behavior).
+    # A later file edit does not make an older meter check current.
     best_rl: dict[str, Any] | None = None
     best_key = (-1.0, -1.0)
     records: list[dict[str, Any]] = []
@@ -786,7 +786,7 @@ def load_codex_data(
     for entry in parsed:
         rl = entry.get("rate_limits")
         if isinstance(rl, dict):
-            key = (float(rl.get("mtime") or 0), float(rl.get("ts") or 0))
+            key = (float(rl.get("ts") or 0), float(rl.get("mtime") or 0))
             if key > best_key:
                 best_key = key
                 best_rl = rl

@@ -102,8 +102,8 @@ def counts(result):
         windows[-1][1] += 1
     sizes = ", ".join(str(n) for _, n in windows) or "none"
     reasons = ", ".join(f"{k} {v}" for k, v in sorted(excluded.items())) or "none"
-    return (f"{checks} checks, {hits} refusals aside, {len(pairs)} pairs "
-            f"({len(windows)} windows, pairs per window {sizes}). Exclusions: {reasons}")
+    return (f"checks {checks}, refusals set aside {hits}, pairs {len(pairs)}, "
+            f"windows {len(windows)} (pairs per window {sizes}). Exclusions: {reasons}")
 
 
 def score(pairs):
@@ -111,11 +111,26 @@ def score(pairs):
         return "0 pairs, insufficient history"
     errors = [abs(predicted - (100 - b["session_left"])) for _, b, predicted in pairs]
     repeats = [abs(a["session_left"] - b["session_left"]) for a, b, _ in pairs]
-    ours, baseline = statistics.median(errors), statistics.median(repeats)
+    ours, baseline = round(statistics.median(errors), 2), round(statistics.median(repeats), 2)
     verdict = "higher error" if ours > baseline else "lower error" if ours < baseline else "tie"
     caution = ", too few pairs to judge" if len(pairs) < 10 else ""
-    return (f"{len(pairs)} pairs, median absolute error {ours:.2f} vs repeating the last reading "
+    noun = "pair" if len(pairs) == 1 else "pairs"
+    return (f"{len(pairs)} {noun}, median absolute error {ours:.2f} vs repeating the last reading "
             f"{baseline:.2f} percentage points ({verdict}{caution})")
+
+
+def recorded_line(rows, provider, now):
+    """Score only the first check after a display, with the same preceding reading."""
+    checks = sorted((r for r in rows if r["provider"] == provider and r["at"] <= now
+                     and r.get("source") in ("manual", "t3", "meter")
+                     and r.get("session_left") is not None), key=lambda r: r["at"])
+    pairs = []
+    for prior, target in zip(checks, checks[1:]):
+        shown = target.get("shown")
+        if (shown and prior["at"] == shown["at"] and prior["session_left"] == shown["session_left"]
+                and prior["at"] <= shown["shown_at"] < target["at"] and not exclusion(shown, target)):
+            pairs.append((shown, target, shown["used"]))
+    return "Accuracy (recorded at the time): " + score(pairs)
 
 
 def main():
@@ -129,7 +144,10 @@ def main():
     now = args.as_of or time.time()
     cache = {"files": {}}
     codex = load_codex_data(args.home / ".codex", cache, now)
-    rows.extend(codex_checks(codex))
+    archived = {(r["at"], r.get("session_left"), r.get("session_resets_at"))
+                for r in rows if r.get("source") == "meter"}
+    rows.extend(r for r in codex_checks(codex)
+                if (r["at"], r["session_left"], r["session_resets_at"]) not in archived)
     steps = {
         "claude": claude_steps(load_claude_data(args.home / ".claude/projects", cache, now)),
         "codex": codex_steps(codex),
