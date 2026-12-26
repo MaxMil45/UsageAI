@@ -106,6 +106,18 @@ def counts(result):
             f"({len(windows)} windows, pairs per window {sizes}). Exclusions: {reasons}")
 
 
+def score(pairs):
+    if not pairs:
+        return "0 pairs, insufficient history"
+    errors = [abs(predicted - (100 - b["session_left"])) for _, b, predicted in pairs]
+    repeats = [abs(a["session_left"] - b["session_left"]) for a, b, _ in pairs]
+    ours, baseline = statistics.median(errors), statistics.median(repeats)
+    verdict = "higher error" if ours > baseline else "lower error" if ours < baseline else "tie"
+    caution = ", too few pairs to judge" if len(pairs) < 10 else ""
+    return (f"{len(pairs)} pairs, median absolute error {ours:.2f} vs repeating the last reading "
+            f"{baseline:.2f} percentage points ({verdict}{caution})")
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--data-dir", type=Path, default=Path(__file__).resolve().parents[1] / "data")
@@ -129,6 +141,10 @@ def main():
         result = replay([r for r in rows if r["provider"] == provider and r["at"] <= now], steps[provider])
         results[provider] = result
         print(provider, counts(result))
+    if not args.counts_only:
+        for provider, result in results.items():
+            print(provider, score(result[0]))
+        print("Checks within a window are related. Frequent updates can favour repeating the last reading.")
 
 
 if __name__ == "__main__":
