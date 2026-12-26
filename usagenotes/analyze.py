@@ -4,7 +4,9 @@ from __future__ import annotations
 
 import collections
 import datetime as dt
+import re
 import statistics
+from pathlib import Path
 from typing import Any
 
 from .classify import KIND_RULES, KINDS
@@ -29,8 +31,34 @@ def _norm_project_name(raw: str | None, canonical: dict[str, str]) -> str | None
     return raw.strip()[:48]
 
 
+def _repo_name(folder: str) -> str | None:
+    """The name of the GitHub repository a folder was cloned from, read from its .git/config."""
+    if not folder:
+        return None
+    try:
+        text = (Path(folder) / ".git" / "config").read_text(encoding="utf-8", errors="replace")
+    except OSError:
+        return None
+    m = re.search(r'\[remote "origin"\][^\[]*?\burl\s*=\s*\S*github\.com[:/][^/\s]+/([\w.-]+)', text)
+    return m.group(1).removesuffix(".git") if m else None
+
+
+def _project_from_title(title: str | None, canonical: dict[str, str]) -> str | None:
+    """The known project a title starts with, as in "MyApp: fix the menu". None when unsure."""
+    head, colon, _ = (title or "").partition(":")
+    head = head.strip().lower()
+    if not colon or not head:
+        return None
+    if head in canonical:
+        return canonical[head]
+    # "MyApp" also stands for a project called "MyApp_Project" or "myapp-web", if only one fits.
+    fits = {name for low, name in canonical.items() if re.split(r"[-_ .]", low)[0] == head}
+    return fits.pop() if len(fits) == 1 else None
+
+
 def _resolve_project(
     *,
+    title: str | None = None,
     folder_counts: dict[str, int] | None,
     tied_prs: list[dict[str, Any]],
     t3_project: str | None,
@@ -41,6 +69,9 @@ def _resolve_project(
     canonical: dict[str, str],
 ) -> tuple[str | None, str]:
     """Resolve (project_name_or_None, source) without ever returning a scratch id.
+
+    A title that names one known project ("MyApp: fix the menu") comes before all of these,
+    except for a job that mostly manages others.
 
     Order:
       1. Folders the job's own tool calls used (or Orchestration if mostly managing jobs)
@@ -80,6 +111,10 @@ def _resolve_project(
         return "Orchestration", "orchestration"
     if child_count >= 2 and len(clean_folders) >= 2:
         return "Orchestration", "orchestration"
+
+    named = _project_from_title(title, canonical)
+    if named and not is_orch:
+        return named, "title"
 
     # 1. Most-used repo folder from the job's own tool calls.
     if clean_folders:
@@ -715,6 +750,14 @@ def build_jobs(
     for pname in (t3_meta or {}).get("project_names") or []:
         if not is_scratch_project(pname):
             canonical[pname.lower()] = pname
+    # A folder can have another name than its GitHub repository. Count both as the repository.
+    for proj in (t3_meta or {}).get("projects") or []:
+        root = str(proj.get("workspace_root") or "").rstrip("\\/")
+        repo_name = _repo_name(root)
+        if repo_name and not is_scratch_project(repo_name):
+            for name in (str(proj.get("title") or ""), re.split(r"[\\/]", root)[-1], repo_name):
+                if name and not is_scratch_project(name):
+                    canonical[name.lower()] = repo_name
     for pr_info in gh_pr_states.values():
         repo = str(pr_info.get("repo") or "")
         if "/" in repo:
@@ -761,6 +804,7 @@ def build_jobs(
         total_tc = int(sess.get("total_tool_calls") or 0)
         orch_tc = int(sess.get("orch_tool_calls") or 0)
         pre_proj, proj_src = _resolve_project(
+            title=(t3_info.get("title") if t3_info else None) or sess.get("title"),
             folder_counts=sess.get("folder_counts"),
             tied_prs=log_prs + (t3_prs or []),
             t3_project=t3_info.get("project") if t3_info else None,
@@ -875,6 +919,7 @@ def build_jobs(
         t3_prs = t3_info.get("prs") if t3_info else []
         child_count = int(t3_info.get("child_count") or 0) if t3_info else 0
         pre_proj, proj_src = _resolve_project(
+            title=(t3_info.get("title") if t3_info else None) or sess.get("title"),
             folder_counts=sess.get("folder_counts"),
             tied_prs=log_prs + (t3_prs or []),
             t3_project=t3_info.get("project") if t3_info else None,
@@ -974,6 +1019,7 @@ def build_jobs(
             t3_prs = t3_info.get("prs") if t3_info else []
             child_count = int(t3_info.get("child_count") or 0) if t3_info else 0
             pre_proj, proj_src = _resolve_project(
+                title=t3_info.get("title") if t3_info else None,
                 folder_counts=None,
                 tied_prs=t3_prs or [],
                 t3_project=t3_info.get("project") if t3_info else None,
