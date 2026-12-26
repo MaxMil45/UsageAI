@@ -335,7 +335,7 @@ def parse_claude_file(file_path: Path, claude_projects_dir: Path, cutoff_ts: flo
                 units_new = (inp + 2.0 * cc + 5.0 * out) * w / 1e6
                 msgs[mid] = [
                     mid,
-                    round(ts, 2),
+                    ts,
                     model,
                     round(units_new + units_cr, 6),
                     round(units_cr, 6),
@@ -565,6 +565,7 @@ def parse_codex_file(file_path: Path, cutoff_ts: float) -> dict[str, Any]:
     orch_tool_calls = 0
     latest_rl: dict[str, Any] | None = None
     latest_rl_ts: float = 0.0
+    checks = []
     prev_total: tuple[int, int, int, int] | None = None
     word_counts: collections.Counter[str] = collections.Counter()
     user_turns = 0
@@ -642,7 +643,7 @@ def parse_codex_file(file_path: Path, cutoff_ts: float) -> dict[str, Any]:
                 rl = payload.get("rate_limits")
                 if isinstance(rl, dict) and (rl.get("primary") or rl.get("secondary")):
                     cleaned_rl: dict[str, Any] = {
-                        "ts": round(ts, 2),
+                        "ts": ts,
                         "mtime": round(mtime, 2),
                         "plan_type": rl.get("plan_type"),
                     }
@@ -654,6 +655,12 @@ def parse_codex_file(file_path: Path, cutoff_ts: float) -> dict[str, Any]:
                                 "window_minutes": int(win.get("window_minutes") or (300 if key == "primary" else 10080)),
                                 "resets_at": int(win["resets_at"]),
                             }
+                    primary = cleaned_rl.get("primary")
+                    if (primary and primary["window_minutes"] == 300
+                            and rl.get("limit_id") in (None, "codex")
+                            and (rl.get("primary") or {}).get("used_percent") is not None
+                            and _parse_iso_ts(obj.get("timestamp")) is not None and ts >= cutoff_ts):
+                        checks.append([ts, primary["used_percent"], primary["resets_at"]])
                     if ts >= latest_rl_ts:
                         latest_rl = cleaned_rl
                         latest_rl_ts = ts
@@ -683,7 +690,7 @@ def parse_codex_file(file_path: Path, cutoff_ts: float) -> dict[str, Any]:
                         pending_tools = []
                         records.append(
                             [
-                                round(ts, 2),
+                                ts,
                                 current_model,
                                 uncached,
                                 cached,
@@ -706,6 +713,7 @@ def parse_codex_file(file_path: Path, cutoff_ts: float) -> dict[str, Any]:
         "total_tool_calls": total_tool_calls,
         "orch_tool_calls": orch_tool_calls,
         "rate_limits": latest_rl,
+        "checks": checks,
         "user_turns": user_turns,
         "words": dict(word_counts),
         "records": records,
@@ -747,7 +755,7 @@ def load_codex_data(
         if sig is None:
             continue
         live_keys.add(sig[0])
-        if cached is not None and cached.get("provider") == "codex":
+        if cached is not None and cached.get("provider") == "codex" and "checks" in cached:
             files_cached += 1
             parsed.append(cached)
             continue
@@ -840,6 +848,7 @@ def load_codex_data(
         "records": records,
         "sessions": sessions,
         "rate_limits": best_rl,
+        "checks": [c for entry in parsed for c in entry["checks"]],
         "files_scanned": files_scanned,
         "files_cached": files_cached,
     }
