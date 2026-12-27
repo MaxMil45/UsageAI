@@ -57,7 +57,7 @@ class AccuracyTests(unittest.TestCase):
             line = recorded_line(rows, "claude", T + 40)
             self.assertIn("recorded at the time", line)
             self.assertIn("1 pair, median absolute error 1.00 vs repeating the last reading 6.00", line)
-            self.assertIn("insufficient history", recorded_line(rows, "claude", T + 15))
+            self.assertIn("not enough readings", recorded_line(rows, "claude", T + 15))
 
     def test_age_and_estimated_part_are_capped_at_the_displayed_limit(self):
         data = {"readings": [reading(left=5, units=950)],

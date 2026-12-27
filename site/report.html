@@ -1,0 +1,241 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>UsageNotes</title>
+<style>
+:root {
+  --bg: #f7f8fa;
+  --card: #ffffff;
+  --text: #1b222c;
+  --muted: #5a6575;
+  --border: #dfe4ec;
+  --accent: #2563eb;
+  --track: #e9edf3;
+  --ok: #15803d;
+  --warn: #b45309;
+  --warn-bg: #fef3c7;
+  --danger: #b91c1c;
+  --danger-bg: #fee2e2;
+  --note-bg: #f1f5f9;
+}
+@media (prefers-color-scheme: dark) {
+  :root {
+    --bg: #0f141b;
+    --card: #171e27;
+    --text: #e6ecf3;
+    --muted: #98a6b8;
+    --border: #2a3444;
+    --accent: #60a5fa;
+    --track: #263041;
+    --ok: #4ade80;
+    --warn: #fbbf24;
+    --warn-bg: #3b2a08;
+    --danger: #f87171;
+    --danger-bg: #3f1414;
+    --note-bg: #1e2836;
+  }
+}
+* { box-sizing: border-box; }
+body {
+  margin: 0;
+  padding: 16px;
+  font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+  background: var(--bg);
+  color: var(--text);
+  line-height: 1.45;
+  font-size: 15px;
+}
+.wrap { max-width: 980px; margin: 0 auto; }
+header { margin-bottom: 18px; }
+h1 { margin: 0 0 4px; font-size: 1.55rem; }
+h2 { margin: 0 0 10px; font-size: 1.15rem; }
+h3 { margin: 14px 0 6px; font-size: 0.98rem; color: var(--muted); }
+p { margin: 6px 0; }
+.sub { color: var(--muted); font-size: 0.9rem; }
+section {
+  background: var(--card);
+  border: 1px solid var(--border);
+  border-radius: 10px;
+  padding: 16px;
+  margin-bottom: 14px;
+}
+.grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(230px, 1fr));
+  gap: 12px;
+}
+.tile {
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  padding: 12px;
+}
+.big { font-size: 1.4rem; font-weight: 700; margin: 4px 0; }
+.badge {
+  display: inline-block;
+  font-size: 0.75rem;
+  font-weight: 600;
+  padding: 2px 7px;
+  border-radius: 99px;
+  margin-left: 6px;
+  vertical-align: middle;
+}
+.badge.ok { color: var(--ok); border: 1px solid var(--ok); }
+.badge.warn { color: var(--warn); background: var(--warn-bg); border: 1px solid var(--warn); }
+.badge.danger { color: var(--danger); background: var(--danger-bg); border: 1px solid var(--danger); }
+.badge.neutral { color: var(--muted); border: 1px solid var(--border); }
+.bar {
+  height: 10px;
+  background: var(--track);
+  border-radius: 99px;
+  overflow: hidden;
+  margin: 6px 0;
+}
+.fill { height: 100%; background: var(--accent); border-radius: 99px; }
+.fill.warn { background: var(--warn); }
+.fill.danger { background: var(--danger); }
+.fill.ok { background: var(--ok); }
+.note {
+  background: var(--note-bg);
+  border-left: 3px solid var(--accent);
+  padding: 8px 10px;
+  border-radius: 4px;
+  font-size: 0.88rem;
+  color: var(--text);
+  margin: 8px 0;
+}
+.table-wrap { overflow-x: auto; -webkit-overflow-scrolling: touch; }
+table { width: 100%; border-collapse: collapse; font-size: 0.9rem; }
+th, td { text-align: left; padding: 6px 8px; border-bottom: 1px solid var(--border); vertical-align: top; }
+th { color: var(--muted); font-weight: 600; font-size: 0.82rem; white-space: nowrap; }
+td.num, th.num { text-align: right; white-space: nowrap; }
+.mini-bar {
+  display: inline-block;
+  width: 64px;
+  height: 7px;
+  background: var(--track);
+  border-radius: 99px;
+  overflow: hidden;
+  vertical-align: middle;
+  margin-left: 6px;
+}
+.mini-bar > span { display: block; height: 100%; background: var(--accent); }
+ul.compact { margin: 6px 0; padding-left: 18px; font-size: 0.88rem; }
+code {
+  font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+  font-size: 0.85em;
+  background: var(--track);
+  padding: 1px 4px;
+  border-radius: 4px;
+}
+.path-cell { overflow-wrap: anywhere; min-width: 165px; }
+.sample { max-width: 980px; margin: 0 auto 14px; padding: 8px 12px; border-radius: 8px; background: var(--warn-bg); color: var(--warn); font-weight: 600; }
+footer { color: var(--muted); font-size: 0.82rem; text-align: center; padding: 8px 0 18px; }
+a { color: var(--accent); }
+@media (max-width: 520px) {
+  body { padding: 10px; font-size: 14px; }
+  section { padding: 12px; }
+  .mini-bar { display: none; }
+  .fc-table { min-width: 680px; }
+  .fc-table td:last-child { min-width: 190px; }
+}
+</style>
+</head>
+<body><p class='sample'>Sample report. Every project, chat and number here is invented.</p>
+<div class="wrap">
+<header>
+  <h1>UsageNotes</h1>
+  <p class="sub">Local snapshot generated 2026-12-27 11:29 · last 30 days · nothing leaves this computer.</p>
+</header>
+
+<section id="now">
+  <h2>Now</h2>
+  <div class="grid"><div class='tile'><div><strong>Claude 5 hours</strong><span class="badge ok">OK</span></div><div class='big'>about 43% used</div><div class="bar"><div class="fill ok" style="width:43.0%"></div></div><p class='sub'>Resets Sun 13:35 (in 2h 5m)</p><p>Safe at present pace (would pass 100% after reset, ~Sun 15:20)</p><p class='sub'>Reading 6m old, 43% used + 0.0 percentage points estimated.</p><p class='sub'>Accuracy (recorded at the time): not enough readings to check yet</p></div><div class='tile'><div><strong>Claude week</strong><span class="badge ok">OK</span></div><div class='big'>29% used</div><div class="bar"><div class="fill ok" style="width:29.0%"></div></div><p class='sub'>Resets Wed 09:29 (in 2d 21h)</p><p>Safe at present pace (would pass 100% after reset, ~Wed 11:25)</p><p class='sub'>Real reading, 6m old. No estimated use added.</p></div><div class='tile'><div><strong>ChatGPT 5 hours</strong><span class='badge neutral'>Rough</span></div><div class='big'>no reading</div><p></p><p class='sub'>Enter one with: python -m usagenotes reading codex</p><p class='sub'>Accuracy (recorded at the time): not enough readings to check yet</p></div><div class='tile'><div><strong>Gemini 5 hours</strong><span class='badge neutral'>Rough</span></div><div class='big'>no reading</div><p></p><p class='sub'>Enter one with: python -m usagenotes reading gemini</p><p class='sub'>Accuracy (recorded at the time): not enough readings to check yet</p></div><div class='tile'><div><strong>Gemini / Antigravity</strong><span class='badge neutral'>No cache</span></div><p class='sub'>T3 Code Gemini usage caches were not found.</p></div></div>
+  <p class="sub">Warnings show at <strong>60%</strong> (heads up) and <strong>80%</strong> (near limit). Claude use is weighted by list price, so 1 unit (u) is not 1 token.</p>
+</section>
+
+<section id="plan">
+  <h2>What fits now</h2>
+  <h3>Claude</h3><p>Room for about 47% of a session. Week: more than enough for the time left.</p><ul class='compact'><li>claude-sonnet-5-6: room for about 10 usual jobs (range 8 to 12) (usual 4.3%, most jobs 3.9-5.7% of a session, from 3 merged/useful jobs)</li><li>claude-opus-5-6: room for about 3 usual jobs (range 2 to 4) (usual 14.4%, most jobs 11-21% of a session, from 4 merged/useful jobs)</li></ul>
+  <p class="sub">Estimates from your readings and past merged or useful jobs.</p>
+</section>
+
+<section id='forecast'><h2>Next-job forecast</h2><div class='note'><strong>How this is estimated:</strong> Uses all earlier finished jobs for the same model (not only merged/useful ones; falls back to all models for that provider when fewer than 5 exist). The likely range covers 8 in 10 past jobs, leaving out the smallest and largest tenth. Splitting by project, effort, or title did not beat this simpler rule on later jobs in backtesting. What fits now above counts only merged or useful jobs, so job counts and shares can differ here. Total tokens are mostly cache reads; session share accounts for cache reads counting less.</div><div class='table-wrap'><table class='fc-table'><thead><tr><th>Model</th><th class='num'>Share of a session<br><span class='sub'>usual / likely range</span></th><th class='num'>Tokens (total)<br><span class='sub'>usual / likely range</span></th><th class='num'>Past jobs</th><th>Fits now</th></tr></thead><tbody><tr><td>Claude<br><span class='sub'><code>claude-opus-5-6</code></span></td><td class='num'>~17%<br><span class='sub'>11%–28%</span></td><td class='num'>2.4M<br><span class='sub'>1.4M–5.0M</span></td><td class='num'>5</td><td>Likely fits: even the high end (28%) fits in 47% room.</td></tr><tr><td>Claude<br><span class='sub'><code>claude-sonnet-5-6</code></span></td><td class='num'>~12%<br><span class='sub'>4.2%–25%</span></td><td class='num'>1.6M<br><span class='sub'>706k–6.1M</span></td><td class='num'>9<br><span class='sub'>fallback (4 own)</span></td><td>Likely fits: even the high end (25%) fits in 47% room.</td></tr></tbody></table></div><h3>Past merged/useful jobs</h3><p class='sub'>Models got different jobs, so this does not name a best model. Total tokens are mostly cache reads; share of a session (where calibrated) is an estimate from your readings.</p><div class='table-wrap'><table><thead><tr><th>Provider / Model (effort)</th><th class='num'>Jobs</th><th class='num'>Usual tokens</th><th class='num'>Usual session share</th><th class='num'>No-fault reviews</th></tr></thead><tbody><tr><td>Claude / <code>claude-opus-5-6</code> (unspecified)</td><td class='num'>4</td><td colspan='3' class='sub'>too few to judge</td></tr><tr><td>Claude / <code>claude-sonnet-5-6</code> (unspecified)</td><td class='num'>3</td><td colspan='3' class='sub'>too few to judge</td></tr></tbody></table></div><h3>Track record</h3><ul class='compact'><li><strong>Recorded at the time:</strong> no scored forecasts yet.</li><li><strong>Looked at afterwards (rebuilt from dated logs):</strong> 4 jobs, usually within 2.35×, 25% inside the likely range (8 in 10 past jobs) vs plain provider median usually within 2.35× (25% in range) (too few to judge).</li></ul></section>
+
+<section id="advice">
+  <h2>Do this to use less</h2>
+  <h3>Claude</h3><ul><li>Match the effort level to the job: thinking is about 36% of Claude use. Keep high effort for hard problems.</li><li>Name the files and lines to look at: reading and searching is about 34% of Claude use. Keep short project notes so it is not searched again.</li><li>Ask for lookups to be combined into one step: 160 came straight after another lookup, and re-reading the chat for them was 21% of Claude use (the most you could save).</li></ul><p class='sub'>Claude and Gemini are shown separately and never combined. Extra costs are estimates.</p>
+</section>
+
+<section id="costs">
+  <h2>Cost per finished job</h2>
+  <p>Finished jobs: 7 with a result, 2 without, 0 still running.</p><p class='sub'>A result is a merged PR of the job's own, or a job you marked useful. Costs are estimated ranges, worked out from your real readings.</p><h3>Per model</h3><div class='table-wrap'><table><thead><tr><th>Tool</th><th>Model</th><th class='num'>Jobs</th><th class='num'>Median cost</th></tr></thead><tbody><tr><td>claude</td><td>claude-opus-5-6</td><td class='num'>4</td><td class='num'>12-18% of a session</td></tr><tr><td>claude</td><td>claude-sonnet-5-6</td><td class='num'>3</td><td class='num'>3.6-5.4% of a session</td></tr></tbody></table></div><h3>Per project</h3><div class='table-wrap'><table><thead><tr><th>Tool</th><th>Project</th><th class='num'>Jobs</th><th class='num'>Median cost</th></tr></thead><tbody><tr><td>claude</td><td>RecipeBox</td><td class='num'>3</td><td class='num'>10-15% of a session</td></tr><tr><td>claude</td><td>PlantDiary</td><td class='num'>2</td><td class='num'>6.2-9.3% of a session</td></tr><tr><td>claude</td><td>TrailMap</td><td class='num'>2</td><td class='num'>12-18% of a session</td></tr></tbody></table></div><h3>Every job</h3><div class='table-wrap'><table><thead><tr><th>Date</th><th>Job</th><th>Project</th><th>Model</th><th>Result</th><th class='num'>Cost</th></tr></thead><tbody><tr><td>2026-12-27</td><td>RecipeBox: Fix the empty search page</td><td>RecipeBox</td><td>claude-sonnet-5-6</td><td>marked useful</td><td class='num'>3.1-4.7% of a session</td></tr><tr><td>2026-12-26</td><td>RecipeBox: Add a shopping list</td><td>RecipeBox</td><td>claude-opus-5-6</td><td>marked useful</td><td class='num'>14-21% of a session</td></tr><tr><td>2026-12-25</td><td>TrailMap: Speed up the route search</td><td>TrailMap</td><td>claude-opus-5-6</td><td>marked useful</td><td class='num'>19-28% of a session</td></tr><tr><td>2026-12-23</td><td>PlantDiary: Remind me to water</td><td>PlantDiary</td><td>claude-sonnet-5-6</td><td>marked useful</td><td class='num'>3.6-5.4% of a session</td></tr><tr><td>2026-12-22</td><td>RecipeBox: Import recipes from a file</td><td>RecipeBox</td><td>claude-opus-5-6</td><td>marked useful</td><td class='num'>10-15% of a session</td></tr><tr><td>2026-12-21</td><td>TrailMap: Print a walk</td><td>TrailMap</td><td>claude-sonnet-5-6</td><td>marked useful</td><td class='num'>5.0-7.5% of a session</td></tr><tr><td>2026-12-20</td><td>PlantDiary: Photo upload fails</td><td>PlantDiary</td><td>claude-opus-5-6</td><td>marked useful</td><td class='num'>8.9-13% of a session</td></tr><tr><td>2026-12-27</td><td>TrailMap: Improve the map</td><td>TrailMap</td><td>claude-opus-5-6</td><td>no result: none found</td><td class='num'>26-39% of a session</td></tr><tr><td>2026-12-24</td><td>PlantDiary: Continue</td><td>PlantDiary</td><td>claude-sonnet-5-6</td><td>no result: marked not useful</td><td class='num'>19-29% of a session</td></tr></tbody></table></div>
+</section>
+
+<section id='actions'><h2>Which actions use the most</h2><p class='sub'>Claude logs only, last 30 days, 326 steps. Each share counts the text when it arrived and every time the chat read it again. Estimates.</p><div class='table-wrap'><table><thead><tr><th>Action</th><th class='num'>Share of Claude use</th><th class='num'>Times</th><th class='num'>Tokens each</th></tr></thead><tbody><tr><td>Thinking (not shown in the chat)</td><td class='num'>35.6%<span class="mini-bar"><span style="width:35.6%"></span></span></td><td class='num'></td><td class='num'></td></tr><tr><td>Reading and searching files</td><td class='num'>34.0%<span class="mini-bar"><span style="width:34.0%"></span></span></td><td class='num'>178</td><td class='num'>2,333</td></tr><tr><td>Starting text (instructions, tools, skills) or a chat summary</td><td class='num'>19.2%<span class="mini-bar"><span style="width:19.2%"></span></span></td><td class='num'></td><td class='num'></td></tr><tr><td>Git and GitHub</td><td class='num'>4.7%<span class="mini-bar"><span style="width:4.7%"></span></span></td><td class='num'>56</td><td class='num'>1,225</td></tr><tr><td>Tests and checks</td><td class='num'>3.2%<span class="mini-bar"><span style="width:3.2%"></span></span></td><td class='num'>36</td><td class='num'>1,289</td></tr><tr><td>Other added text (notices, tool lists)</td><td class='num'>1.5%<span class="mini-bar"><span style="width:1.5%"></span></span></td><td class='num'></td><td class='num'></td></tr><tr><td>Writing code, files and commands</td><td class='num'>1.2%<span class="mini-bar"><span style="width:1.2%"></span></span></td><td class='num'></td><td class='num'></td></tr><tr><td>Saving files (the tool&#x27;s answer)</td><td class='num'>0.5%<span class="mini-bar"><span style="width:0.5%"></span></span></td><td class='num'>56</td><td class='num'>118</td></tr></tbody></table></div></section>
+
+
+
+<section id="where">
+  <h2>Where it went</h2>
+  <div class='note'><strong>Current Claude 5-hour window</strong> (estimate)</div><h3>Threads (current window)</h3><div class='table-wrap'><table><thead><tr><th>Thread</th><th class='num'>Used</th><th class='num'>Share</th></tr></thead><tbody><tr><td>TrailMap: Improve the map<br><span class='sub'>TrailMap</span></td><td class='num'>1.10 u</td><td class='num'>89%<span class="mini-bar"><span style="width:89.2%"></span></span></td></tr><tr><td>RecipeBox: Fix the empty search page<br><span class='sub'>RecipeBox</span></td><td class='num'>0.13 u</td><td class='num'>11%<span class="mini-bar"><span style="width:10.8%"></span></span></td></tr></tbody></table></div><h3>Kind of work (current window)</h3><div class='table-wrap'><table><thead><tr><th>Name</th><th class='num'>Used</th><th class='num'>Share</th></tr></thead><tbody><tr><td>building</td><td class='num'>0.09 u</td><td class='num'>8%<span class="mini-bar"><span style="width:7.5%"></span></span></td></tr><tr><td>reading</td><td class='num'>0.47 u</td><td class='num'>38%<span class="mini-bar"><span style="width:37.9%"></span></span></td></tr><tr><td>testing</td><td class='num'>0.08 u</td><td class='num'>6%<span class="mini-bar"><span style="width:6.4%"></span></span></td></tr><tr><td>chat history read again</td><td class='num'>0.59 u</td><td class='num'>48%<span class="mini-bar"><span style="width:48.2%"></span></span></td></tr><tr><td>other</td><td class='num'>0.00 u</td><td class='num'>0%<span class="mini-bar"><span style="width:0.0%"></span></span></td></tr></tbody></table></div>
+  <div class="grid">
+    <div><h3>Claude by project (30d, est.)</h3><div class='table-wrap'><table><thead><tr><th>Name</th><th class='num'>Used</th><th class='num'>Share</th></tr></thead><tbody><tr><td>TrailMap</td><td class='num'>2.09 u</td><td class='num'>46%<span class="mini-bar"><span style="width:45.9%"></span></span></td></tr><tr><td>PlantDiary</td><td class='num'>1.33 u</td><td class='num'>29%<span class="mini-bar"><span style="width:29.3%"></span></span></td></tr><tr><td>RecipeBox</td><td class='num'>1.12 u</td><td class='num'>25%<span class="mini-bar"><span style="width:24.8%"></span></span></td></tr></tbody></table></div></div>
+    <div><h3>Claude by model (30d, est.)</h3><div class='table-wrap'><table><thead><tr><th>Name</th><th class='num'>Used</th><th class='num'>Share</th></tr></thead><tbody><tr><td>claude-opus-5-6</td><td class='num'>3.24 u</td><td class='num'>71%<span class="mini-bar"><span style="width:71.4%"></span></span></td></tr><tr><td>claude-sonnet-5-6</td><td class='num'>1.30 u</td><td class='num'>29%<span class="mini-bar"><span style="width:28.6%"></span></span></td></tr></tbody></table></div></div>
+  </div>
+  <h3>Claude largest threads (30d, est.)</h3><div class='table-wrap'><table><thead><tr><th>Thread</th><th class='num'>Used</th><th class='num'>Share</th></tr></thead><tbody><tr><td>TrailMap: Improve the map<br><span class='sub'>TrailMap</span></td><td class='num'>1.10 u</td><td class='num'>24%<span class="mini-bar"><span style="width:24.1%"></span></span></td></tr><tr><td>PlantDiary: Continue<br><span class='sub'>PlantDiary</span></td><td class='num'>0.81 u</td><td class='num'>18%<span class="mini-bar"><span style="width:17.9%"></span></span></td></tr><tr><td>TrailMap: Speed up the route search<br><span class='sub'>TrailMap</span></td><td class='num'>0.78 u</td><td class='num'>17%<span class="mini-bar"><span style="width:17.3%"></span></span></td></tr><tr><td>RecipeBox: Add a shopping list<br><span class='sub'>RecipeBox</span></td><td class='num'>0.58 u</td><td class='num'>13%<span class="mini-bar"><span style="width:12.7%"></span></span></td></tr><tr><td>RecipeBox: Import recipes from a file<br><span class='sub'>RecipeBox</span></td><td class='num'>0.42 u</td><td class='num'>9%<span class="mini-bar"><span style="width:9.2%"></span></span></td></tr><tr><td>PlantDiary: Photo upload fails<br><span class='sub'>PlantDiary</span></td><td class='num'>0.37 u</td><td class='num'>8%<span class="mini-bar"><span style="width:8.2%"></span></span></td></tr><tr><td>TrailMap: Print a walk<br><span class='sub'>TrailMap</span></td><td class='num'>0.21 u</td><td class='num'>4%<span class="mini-bar"><span style="width:4.5%"></span></span></td></tr><tr><td>PlantDiary: Remind me to water<br><span class='sub'>PlantDiary</span></td><td class='num'>0.15 u</td><td class='num'>3%<span class="mini-bar"><span style="width:3.3%"></span></span></td></tr><tr><td>RecipeBox: Fix the empty search page<br><span class='sub'>RecipeBox</span></td><td class='num'>0.13 u</td><td class='num'>3%<span class="mini-bar"><span style="width:2.9%"></span></span></td></tr></tbody></table></div>
+  <h3>Claude kind of work (30d, est.)</h3><div class='table-wrap'><table><thead><tr><th>Name</th><th class='num'>Used</th><th class='num'>Share</th></tr></thead><tbody><tr><td>building</td><td class='num'>0.40 u</td><td class='num'>9%<span class="mini-bar"><span style="width:8.8%"></span></span></td></tr><tr><td>reading</td><td class='num'>1.93 u</td><td class='num'>42%<span class="mini-bar"><span style="width:42.4%"></span></span></td></tr><tr><td>testing</td><td class='num'>0.25 u</td><td class='num'>5%<span class="mini-bar"><span style="width:5.4%"></span></span></td></tr><tr><td>chat history read again</td><td class='num'>1.97 u</td><td class='num'>43%<span class="mini-bar"><span style="width:43.3%"></span></span></td></tr><tr><td>other</td><td class='num'>0.00 u</td><td class='num'>0%<span class="mini-bar"><span style="width:0.0%"></span></span></td></tr></tbody></table></div>
+  <div class="note"><strong>How kind of work is labeled:</strong><ul class="compact"><li><strong>chat history read again:</strong> The share of weighted usage spent re-reading cached conversation history (cache read tokens).</li><li><strong>building:</strong> New work (input, cache write, output) on turns that edit/write files, patch code, commit, or run build commands.</li><li><strong>testing:</strong> New work on turns that run tests, typechecks, or linters without editing files in the same turn.</li><li><strong>reading:</strong> New work on turns that only read, search, list files, or check git status/diff/log.</li><li><strong>other:</strong> New work on turns with no tool calls (planning/replies) or other tools such as agents and MCP calls.</li></ul></div>
+  <div class="grid">
+    <div><h3>ChatGPT/Codex by project (30d, wtd M tok)</h3><p class='sub'>No data in this range.</p></div>
+    <div><h3>ChatGPT/Codex by model (30d, wtd M tok)</h3><p class='sub'>No data in this range.</p></div>
+  </div>
+  <p class='sub'>No Gemini/Antigravity model rows in this range.</p>
+</section>
+
+<section id="rereading">
+  <h2>Re-reading &amp; what-if shortening</h2>
+  <div class='note'><strong>How the what-if range is calculated:</strong> Replays each chat&#x27;s own context timeline step by step (keeping subagents separate). Whenever the simulated context passes the threshold (150k, 200k, or 300k) and exceeds the starting text plus summary size, a compaction triggers: we add the cost of reading the context to summarize, outputting the summary, and writing the compacted prompt to cache, then keep the summary tokens in context so every later step pays to re-read them. The range brackets optimistic (8k summary, warm cache read at 0.1x) to conservative (25k summary, cold cache read at 1.0x). Assumes shortening causes no extra retries or quality loss.</div><div class='tile' style='margin-bottom:12px'><h3>Claude (326 steps across 9 chats · 43.3% of est. cost is cache read)</h3><p class='sub'>Approximate API list-price ratios (1x new input, 0.1x cache read, 1.25x 5-minute cache write, 2x 1-hour cache write, 5x output), weighted by model family (opus 1.0, fable 2.0, sonnet 0.6, haiku 0.2). This is an approximation of how a subscription counts, not exact billing. Cache write is not split into 5-minute and 1-hour in this provider&#x27;s logs.</p><div class='grid'><div><h3>Share of estimated cost by token type</h3><div class='table-wrap'><table><thead><tr><th>Token type</th><th class='num'>Ratio</th><th class='num'>Tokens</th><th class='num'>Est. cost share</th></tr></thead><tbody><tr><td>New input</td><td class='num'>1.00x</td><td class='num'>1k</td><td class='num'>0.0%<span class="mini-bar"><span style="width:0.0%"></span></span></td></tr><tr><td>Cache read</td><td class='num'>0.10x</td><td class='num'>23.4M</td><td class='num'>43.3%<span class="mini-bar"><span style="width:43.3%"></span></span></td></tr><tr><td>Cache write (not split)</td><td class='num'>2.00x</td><td class='num'>933k</td><td class='num'>34.4%<span class="mini-bar"><span style="width:34.4%"></span></span></td></tr><tr><td>Output</td><td class='num'>5.00x</td><td class='num'>240k</td><td class='num'>22.3%<span class="mini-bar"><span style="width:22.3%"></span></span></td></tr></tbody></table></div></div><div><h3>Re-reading by chat size at that step</h3><div class='table-wrap'><table><thead><tr><th>Chat size at step</th><th class='num'>Steps</th><th class='num'>Cache read</th><th class='num'>Share of re-reading</th></tr></thead><tbody><tr><td>under 100k</td><td class='num'>243</td><td class='num'>12.5M</td><td class='num'>55.3%<span class="mini-bar"><span style="width:55.3%"></span></span></td></tr><tr><td>100k to 200k</td><td class='num'>83</td><td class='num'>10.9M</td><td class='num'>44.7%<span class="mini-bar"><span style="width:44.7%"></span></span></td></tr><tr><td>200k to 400k</td><td class='num'>0</td><td class='num'>0</td><td class='num'>0.0%<span class="mini-bar"><span style="width:0.0%"></span></span></td></tr><tr><td>over 400k</td><td class='num'>0</td><td class='num'>0</td><td class='num'>0.0%<span class="mini-bar"><span style="width:0.0%"></span></span></td></tr></tbody></table></div></div></div><p><strong>Starting text (first step of each chats):</strong> median <strong>21k</strong> tokens (range 21k–21k, 9 counted) · <strong>28.6%</strong> of all re-reading.</p><p class='sub'>First step prompt size (input + cache read + cache write) of each chat; counts up to that size of every later cache read as starting text read again.</p><h3>Top 10 chats with most re-reading</h3><div class='table-wrap'><table><thead><tr><th>Chat title</th><th class='num'>Steps</th><th class='num'>Largest size</th><th class='num'>Cache read</th><th class='num'>Share</th></tr></thead><tbody><tr><td>TrailMap: Improve the map<br><span class='sub'>TrailMap</span></td><td class='num'>60</td><td class='num'>163k</td><td class='num'>5.6M</td><td class='num'>28.5%</td></tr><tr><td>PlantDiary: Continue<br><span class='sub'>PlantDiary</span></td><td class='num'>72</td><td class='num'>185k</td><td class='num'>7.1M</td><td class='num'>21.7%</td></tr><tr><td>TrailMap: Speed up the route search<br><span class='sub'>TrailMap</span></td><td class='num'>46</td><td class='num'>134k</td><td class='num'>3.5M</td><td class='num'>17.8%</td></tr><tr><td>RecipeBox: Add a shopping list<br><span class='sub'>RecipeBox</span></td><td class='num'>38</td><td class='num'>99k</td><td class='num'>2.3M</td><td class='num'>11.7%</td></tr><tr><td>RecipeBox: Import recipes from a file<br><span class='sub'>RecipeBox</span></td><td class='num'>30</td><td class='num'>82k</td><td class='num'>1.5M</td><td class='num'>7.4%</td></tr><tr><td>PlantDiary: Photo upload fails<br><span class='sub'>PlantDiary</span></td><td class='num'>26</td><td class='num'>77k</td><td class='num'>1.2M</td><td class='num'>5.9%</td></tr><tr><td>TrailMap: Print a walk<br><span class='sub'>TrailMap</span></td><td class='num'>22</td><td class='num'>81k</td><td class='num'>1.1M</td><td class='num'>3.3%</td></tr><tr><td>PlantDiary: Remind me to water<br><span class='sub'>PlantDiary</span></td><td class='num'>18</td><td class='num'>57k</td><td class='num'>668k</td><td class='num'>2.0%</td></tr><tr><td>RecipeBox: Fix the empty search page<br><span class='sub'>RecipeBox</span></td><td class='num'>14</td><td class='num'>56k</td><td class='num'>510k</td><td class='num'>1.6%</td></tr></tbody></table></div><h3>What if chats had been shortened? (units include summaries)</h3><div class='table-wrap'><table><thead><tr><th>Shorten at</th><th class='num'>Actual</th><th class='num'>Est. range</th><th class='num'>Change range</th><th class='num'>Summaries</th><th class='num'>Make summary</th><th class='num'>Re-read summary</th></tr></thead><tbody><tr><td>150k</td><td class='num'>4.54</td><td class='num'>4.55–4.98</td><td class='num'>-9.6% to -0.1%</td><td class='num'>2–2</td><td class='num'>0.18–0.59</td><td class='num'>0.01–0.04</td></tr><tr><td>200k</td><td class='num'>4.54</td><td class='num'>4.54–4.54</td><td class='num'>+0.0% to +0.0%</td><td class='num'>0–0</td><td class='num'>0.00–0.00</td><td class='num'>0.00–0.00</td></tr><tr><td>300k</td><td class='num'>4.54</td><td class='num'>4.54–4.54</td><td class='num'>+0.0% to +0.0%</td><td class='num'>0–0</td><td class='num'>0.00–0.00</td><td class='num'>0.00–0.00</td></tr></tbody></table></div></div><h3>ChatGPT / Codex</h3><p class='sub'>No step-level token logs in this range.</p><h3>Gemini / Antigravity</h3><p class='sub'>No step-level token logs in this range.</p>
+</section>
+
+<section id='repeats'><h2>Same file text read again</h2><div class='note'><strong>How to read this:</strong> A new chat still needs to read the file it is about to edit, so repeated file reads are an upper bound — not wasted tokens you can drive to zero. Counts explicit text-file reads only (Read in Claude, read_file in Gemini), matched by full normalized path and exact text (never file name alone). Shell commands, searches, images, errors, and truncated logs are left out. Token counts are rough (~4 characters per token from read results). Claude and Gemini are shown separately and never combined.</div><div class='tile' style='margin-bottom:12px'><h3>Claude (Read tool · 124 reads across 9 chats · 0.0% same text again, ~0 approx. tokens)</h3><div class='table-wrap'><table><thead><tr><th>Read type</th><th class='num'>Reads</th><th class='num'>Approx. tokens</th><th class='num'>Share</th></tr></thead><tbody><tr><td>First time read</td><td class='num'>19</td><td class='num'>~62k</td><td class='num'>15.4%<span class="mini-bar"><span style="width:15.4%"></span></span></td></tr><tr><td>Same text again (same chat)</td><td class='num'>0</td><td class='num'>~0</td><td class='num'>0.0%<span class="mini-bar"><span style="width:0.0%"></span></span></td></tr><tr><td>Same text again (earlier chat)</td><td class='num'>0</td><td class='num'>~0</td><td class='num'>0.0%<span class="mini-bar"><span style="width:0.0%"></span></span></td></tr><tr><td>Same file, different text or lines</td><td class='num'>105</td><td class='num'>~337k</td><td class='num'>84.6%<span class="mini-bar"><span style="width:84.6%"></span></span></td></tr></tbody></table></div><h3>By project</h3><div class='table-wrap'><table><thead><tr><th>Project</th><th class='num'>Chats</th><th class='num'>Same text</th><th class='num'>Repeated</th><th class='num'>Approx. tok</th></tr></thead><tbody><tr><td>TrailMap</td><td class='num'>3</td><td class='num'>0.0%<span class="mini-bar"><span style="width:0.0%"></span></span></td><td class='num'>0</td><td class='num'>~0</td></tr><tr><td>PlantDiary</td><td class='num'>3</td><td class='num'>0.0%<span class="mini-bar"><span style="width:0.0%"></span></span></td><td class='num'>0</td><td class='num'>~0</td></tr><tr><td>RecipeBox</td><td class='num'>3</td><td class='num'>0.0%<span class="mini-bar"><span style="width:0.0%"></span></span></td><td class='num'>0</td><td class='num'>~0</td></tr></tbody></table></div><h3>Files repeated most</h3><p class='sub'>No file had the same text read more than once in this range.</p></div><div class='tile' style='margin-bottom:12px'><h3>Gemini</h3><p class='sub'>No read_file text-file reads found in this range.</p></div></section>
+
+<section id="models">
+  <h2>By model and effort (medians)</h2>
+  <div class="note"><strong>Models got different jobs, so this is not a fair test.</strong> New model names work automatically with no code change. Empty cells mean the log does not record that field. Active time uses T3 Code's completed run times when available, otherwise sums gaps of 5 minutes or less between steps (source stored per job in <code>data/jobs.jsonl</code>).</div>
+  <div class='table-wrap'><table><thead><tr><th>Provider</th><th>Model</th><th>Effort</th><th class='num'>Jobs</th><th class='num'>Med. in</th><th class='num'>Med. cache read</th><th class='num'>Med. cache write</th><th class='num'>Med. out</th><th class='num'>Med. active</th><th class='num'>Med. turns</th></tr></thead><tbody><tr><td>claude</td><td><code>claude-opus-5-6</code></td><td>—</td><td class='num'>5</td><td class='num'>152</td><td class='num'>2.3M</td><td class='num'>99k</td><td class='num'>29k</td><td class='num'>27m 45s</td><td class='num'>1</td></tr><tr><td>claude</td><td><code>claude-sonnet-5-6</code></td><td>—</td><td class='num'>4</td><td class='num'>80</td><td class='num'>870k</td><td class='num'>69k</td><td class='num'>14k</td><td class='num'>14m 15s</td><td class='num'>1</td></tr></tbody></table></div>
+</section>
+
+<section id="outcomes">
+  <h2>What came out</h2>
+  <div class="note"><strong>A merged PR is not the same as value.</strong> Use <code>python -m usagenotes mark &lt;job_id&gt; useful</code> or <code>not-useful</code> to record what actually helped.</div>
+  <p class="sub">Skipped (--no-gh); no earlier GitHub result saved yet. Marked so far: 7 useful, 1 not useful.</p>
+  <div class='table-wrap'><table><thead><tr><th>Project</th><th class='num'>Claude (est.)</th><th class='num'>ChatGPT (wtd)</th><th class='num'>Merged PRs</th><th>PRs</th></tr></thead><tbody><tr><td>TrailMap</td><td class='num'>2.09 u</td><td class='num'>0.00 M</td><td class='num'>0</td><td>—</td></tr><tr><td>PlantDiary</td><td class='num'>1.33 u</td><td class='num'>0.00 M</td><td class='num'>0</td><td>—</td></tr><tr><td>RecipeBox</td><td class='num'>1.12 u</td><td class='num'>0.00 M</td><td class='num'>0</td><td>—</td></tr></tbody></table></div>
+</section>
+
+<section id="words">
+  <h2>Words in requests</h2>
+  <div class="note"><strong>This does not prove a cause.</strong> Words only appear alongside usage; project size, task difficulty, and thread length matter more.</div>
+  <div class='note'><strong>Not enough data yet.</strong> Only 4 jobs have a similar peer (same project, model, and thread length). At least 8 are needed before showing word patterns.</div>
+</section>
+
+<section id="notes">
+  <h2>Notes &amp; recent jobs</h2>
+  <p class="sub">Plain-English entries are saved in <code>data/notes.md</code>. Edited entries are never overwritten.</p>
+  <div class="table-wrap">
+    <table>
+      <thead><tr><th>Job ID</th><th>Date</th><th>Project (source) / Thread</th><th class="num">Cost</th><th class="num">Sent back</th><th>Outcome</th></tr></thead>
+      <tbody><tr><td><code>claude-5a3b1e00-20261227</code></td><td>2026-12-27</td><td>RecipeBox <span class='sub'>(folders)</span><br>RecipeBox: Fix the empty search page</td><td class='num'>0.13 u</td><td class='num'>0</td><td>useful</td></tr><tr><td><code>claude-5a3b1e01-20261227</code></td><td>2026-12-27</td><td>TrailMap <span class='sub'>(folders)</span><br>TrailMap: Improve the map</td><td class='num'>1.10 u</td><td class='num'>0</td><td>unknown</td></tr><tr><td><code>claude-5a3b1e02-20261226</code></td><td>2026-12-26</td><td>RecipeBox <span class='sub'>(folders)</span><br>RecipeBox: Add a shopping list</td><td class='num'>0.58 u</td><td class='num'>0</td><td>useful</td></tr><tr><td><code>claude-5a3b1e03-20261225</code></td><td>2026-12-25</td><td>TrailMap <span class='sub'>(folders)</span><br>TrailMap: Speed up the route search</td><td class='num'>0.78 u</td><td class='num'>0</td><td>useful</td></tr><tr><td><code>claude-5a3b1e04-20261224</code></td><td>2026-12-24</td><td>PlantDiary <span class='sub'>(folders)</span><br>PlantDiary: Continue</td><td class='num'>0.81 u</td><td class='num'>0</td><td>not-useful</td></tr><tr><td><code>claude-5a3b1e05-20261223</code></td><td>2026-12-23</td><td>PlantDiary <span class='sub'>(folders)</span><br>PlantDiary: Remind me to water</td><td class='num'>0.15 u</td><td class='num'>0</td><td>useful</td></tr><tr><td><code>claude-5a3b1e06-20261222</code></td><td>2026-12-22</td><td>RecipeBox <span class='sub'>(folders)</span><br>RecipeBox: Import recipes from a file</td><td class='num'>0.42 u</td><td class='num'>0</td><td>useful</td></tr><tr><td><code>claude-5a3b1e07-20261221</code></td><td>2026-12-21</td><td>TrailMap <span class='sub'>(folders)</span><br>TrailMap: Print a walk</td><td class='num'>0.21 u</td><td class='num'>0</td><td>useful</td></tr><tr><td><code>claude-5a3b1e08-20261220</code></td><td>2026-12-20</td><td>PlantDiary <span class='sub'>(folders)</span><br>PlantDiary: Photo upload fails</td><td class='num'>0.37 u</td><td class='num'>0</td><td>useful</td></tr></tbody>
+    </table>
+  </div>
+</section>
+
+<footer>
+  UsageNotes · local read-only run · Claude files: 0 read / 9 cached ·
+  Codex files: 0 read / 0 cached ·
+  Gemini rows: 0 (0 duplicate rows skipped)
+</footer>
+</div>
+</body>
+</html>

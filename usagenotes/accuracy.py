@@ -108,7 +108,7 @@ def counts(result):
 
 def score(pairs):
     if not pairs:
-        return "0 pairs, insufficient history"
+        return "not enough readings to check yet"
     errors = [abs(predicted - (100 - b["session_left"])) for _, b, predicted in pairs]
     repeats = [abs(a["session_left"] - b["session_left"]) for a, b, _ in pairs]
     ours, baseline = round(statistics.median(errors), 2), round(statistics.median(repeats), 2)
