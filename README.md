@@ -5,7 +5,7 @@ It reads the logs your AI coding tools already keep on your computer and writes 
 
 [![The top of a sample report: how much of each allowance is used, how many usual jobs still fit, and a forecast for the next job](site/report.png)](site/report.png)
 
-*This is a real report made from invented projects. The repository is called UsageAI; the tool inside it is UsageNotes.*
+*This is a real report made from invented projects. [Open the whole report](https://usagenotes.vercel.app/report.html). The repository is called UsageAI; the tool inside it is UsageNotes.*
 
 ## Try it
 

@@ -7,26 +7,30 @@
 <meta name="description" content="Reads the logs your AI coding tools already keep and shows what used your Claude, ChatGPT and Gemini allowance, and what still fits.">
 <meta property="og:title" content="UsageNotes: see where your AI coding allowance goes">
 <meta property="og:description" content="Reads the logs your AI coding tools already keep and shows what used your allowance, and what still fits.">
-<link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 16 16'%3E%3Crect width='16' height='16' rx='3' fill='%231d5fc4'/%3E%3Cpath d='M4 12V8M8 12V4M12 12V6' stroke='white' stroke-width='2'/%3E%3C/svg%3E">
+<link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 16 16'%3E%3Crect width='16' height='16' rx='3' fill='%2311483c'/%3E%3Cpath d='M4 12V8M8 12V4M12 12V6' stroke='white' stroke-width='2'/%3E%3C/svg%3E">
 <link rel="stylesheet" href="style.css">
 </head>
 <body>
+<div class="workspace">
 <header><p class="brand">UsageNotes</p><a href="https://github.com/MaxMil45/UsageAI">Code on GitHub</a></header>
 <main>
-<h1>See where your AI coding allowance goes</h1>
+<section>
+<h1>How much of your coding allowance is left?</h1>
 <p>UsageNotes reads the logs Claude Code, Codex and Gemini already keep on your computer. It shows which projects and chats used the most, and how many usual jobs still fit before the limit.</p>
 <div class="go"><a class="main" href="report.html">Open the sample report</a><a href="#try">Run it on your own logs</a></div>
+</section>
 <figure>
 <a href="report.html"><img src="report.png" width="1020" height="1330" alt="The top of the sample report: 43% of the five-hour allowance and 29% of the week used, how many usual jobs still fit, and a forecast for the next job"></a>
 <figcaption>A real report made by the tool. The projects, chats and numbers in it are invented.</figcaption>
 </figure>
-<h2 id="try">Run it</h2>
+<section class="guide">
+<h2 id="try">Run UsageNotes</h2>
 <p>You need Python 3.10 or newer, and nothing else.</p>
 <pre tabindex="0"><code>git clone https://github.com/MaxMil45/UsageAI
 cd UsageAI
 python -m usagenotes --open</code></pre>
 <p>To see percentages, the tool needs one real reading. T3 Code users get it automatically. Everyone else <a href="https://github.com/MaxMil45/UsageAI#try-it">types it in once</a>.</p>
-<h2>Private</h2>
+<h2>What stays on your computer</h2>
 <p>Your logs are only read, and the report stays on your computer. The one thing it uses the network for is reading your own pull requests through the GitHub command-line tool, and <code>--no-gh</code> turns that off.</p>
 <h2>Limits</h2>
 <ul>
@@ -34,7 +38,9 @@ python -m usagenotes --open</code></pre>
 <li>Use on claude.ai or in the desktop chat app is not in the logs, so it is not counted.</li>
 <li>Tried on Windows 11. Mac and Linux should work but have not been tried.</li>
 </ul>
+</section>
 </main>
 <footer><a href="https://github.com/MaxMil45/UsageAI/blob/main/docs/details.md">Every command and how the estimates are made</a></footer>
+</div>
 </body>
 </html>
