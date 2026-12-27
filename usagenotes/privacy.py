@@ -285,6 +285,8 @@ def extract_dir_segments_from_path(raw_path: str | None) -> list[str]:
     if "users" in low:
         # Skip Users/<username> so personal usernames are never cached or matched.
         start = low.index("users") + 2
+    elif norm.startswith("/home/"):
+        start = 2
     segs: list[str] = []
     # Exclude trailing filename if it looks like a file with extension.
     end = len(parts)
@@ -329,6 +331,9 @@ def extract_repo_candidates_from_path(raw_path: str | None) -> str | None:
             cand = parts[uidx + 2]
             if not is_scratch_project(cand) and not cand.startswith("."):
                 return cand
+    # Linux layout: /home/<user>/<RepoName>/...
+    if norm.startswith("/home/"):
+        parts = parts[2:]
     # Otherwise check leading non-generic folder (e.g. C:/Demo/Alpha/src/foo.py -> Alpha)
     if len(parts) >= 2:
         for cand in parts[:-1]:

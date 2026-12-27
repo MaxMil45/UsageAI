@@ -309,6 +309,11 @@ def load_snapshot(
 def main(argv: list[str] | None = None) -> int:
     argv = list(sys.argv[1:] if argv is None else argv)
 
+    # Support `python -m usagenotes sample` (invented logs only).
+    if argv and argv[0] == "sample":
+        from .sample import sample_main
+        return sample_main(argv[1:], main, _reading_main, DEFAULT_ROOT / "data")
+
     # Support `python -m usagenotes compare ...` (dry-run by default).
     if argv and argv[0] == "compare":
         from .compare import compare_main

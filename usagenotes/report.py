@@ -140,6 +140,7 @@ code {
   border-radius: 4px;
 }
 .path-cell { overflow-wrap: anywhere; min-width: 165px; }
+.sample { max-width: 980px; margin: 0 auto 14px; padding: 8px 12px; border-radius: 8px; background: var(--warn-bg); color: var(--warn); font-weight: 600; }
 footer { color: var(--muted); font-size: 0.82rem; text-align: center; padding: 8px 0 18px; }
 a { color: var(--accent); }
 @media (max-width: 520px) {
@@ -933,7 +934,7 @@ def render_html(snapshot: dict[str, Any], notes_stats: dict[str, int] | None = N
 <section id="now">
   <h2>Now</h2>
   <div class="grid">{''.join(tiles)}</div>
-  <p class="sub">Warnings show at <strong>60%</strong> (heads up) and <strong>80%</strong> (near limit). Claude units match <code>usage.py</code> list-price weights.</p>
+  <p class="sub">Warnings show at <strong>60%</strong> (heads up) and <strong>80%</strong> (near limit). Claude use is weighted by list price, so 1 unit (u) is not 1 token.</p>
 </section>
 
 <section id="plan">
