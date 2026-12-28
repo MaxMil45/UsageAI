@@ -2,14 +2,22 @@
 
 import io
 import json
+import os
+import shutil
+import subprocess
 import tempfile
 import unittest
 from contextlib import redirect_stdout
 from pathlib import Path
 
+from usagenotes.__main__ import _warm_claude_caches
+from usagenotes.cache import load_cache
 from usagenotes.check import check_message
 from usagenotes.coach import _excerpt, analyze, coach_lines, coach_main, read_chats, sample_chats, typed_text
-from usagenotes.coach_page import render_page
+from usagenotes.coach_page import checker_script, render_page
+from usagenotes.parsers import list_claude_files
+from usagenotes.readings import CLAUDE_UNIT_RULES, load_readings, record_readings
+from usagenotes.repeats import summarize_claude_reads
 
 NOW = 1_800_000_000.0
 
@@ -154,6 +162,74 @@ class Page(unittest.TestCase):
         self.assertNotIn("<img src=x", page)
         self.assertIn("&lt;img src=x", page)
         self.assertIn("BirdLog, the home screen", page)
+
+    def test_half_an_emoji_in_a_log_does_not_stop_the_page(self):
+        chat = {"project": "BirdLog", "start": NOW - 3600, "units": 2.0,
+                "messages": [(NOW - 3600, "Improve it \ud83d now", True)]}
+        page = render_page(analyze([chat], 30), ["BirdLog"])
+        self.assertIn("Improve it ? now", page.encode("utf-8").decode("utf-8"))
+
+    @unittest.skipUnless(shutil.which("node"), "needs node")
+    def test_page_checker_agrees_with_check(self):
+        code = "```\n" + "continue\n" * 400 + "```\n"
+        cases = [
+            code + "In src/a.py, fix the loop. Done when tests pass.",
+            code + "In src/a.py, fix the loop; add a cache; remove the timer. Done when tests pass.",
+            "```\ncontinue\n```\nIn src/a.py, fix the loop. Done when tests pass.",
+            "x" * 3000, "make my app better", "In BirdLog, add a sort. Done when the newest is first.",
+        ]
+        wanted = [sorted(check_message(text, {}, [], ["BirdLog"])["issue_keys"]) for text in cases]
+        script = checker_script(["BirdLog"]).split("const $ =")[0]
+        script += f"console.log(JSON.stringify({json.dumps(cases)}.map(t => Object.keys(gaps(t)).sort())));"
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "checker.js"
+            path.write_text(script, encoding="utf-8")
+            done = subprocess.run([shutil.which("node"), str(path)], capture_output=True, text=True, check=True)
+        self.assertEqual(json.loads(done.stdout), wanted)
+
+
+class SharedLogPass(unittest.TestCase):
+    def test_one_shared_pass_gives_the_same_project_as_a_separate_pass(self):
+        def row(kind, n, folder, content, **message):
+            return {"type": kind, "uuid": f"{kind}{n}", "timestamp": f"2027-01-14T10:0{n}:00Z", "cwd": folder,
+                    "message": {"role": kind, "content": content, **message}}
+
+        rows = [
+            row("assistant", 1, "/demo/BirdLog", [
+                {"type": "tool_use", "id": "t1", "name": "Read", "input": {"file_path": "notes.md"}}],
+                id="m1", model="claude-sonnet-x", usage={"input_tokens": 10}),
+            row("user", 2, "/demo/BirdLog", [{"type": "tool_result", "tool_use_id": "t1", "content": "hello"}]),
+            row("user", 3, "/demo/Pantry", "now look at the other one"),
+        ]
+        with tempfile.TemporaryDirectory() as tmp:
+            logs, data = Path(tmp) / "logs", Path(tmp) / "data"
+            path = logs / "demo" / "s1.jsonl"
+            path.parent.mkdir(parents=True)
+            path.write_text("\n".join(map(json.dumps, rows)), encoding="utf-8")
+            os.utime(path, (NOW - 100, NOW - 100))
+            _warm_claude_caches(logs, list_claude_files(logs), load_cache(data / "cache.json"), data, NOW, 30,
+                                include_repeats=True)
+            saved = load_cache(data / "claude_repeats_cache.json")["files"]
+            shared = [entry["data"] for entry in saved.values()]
+            self.assertEqual(shared, [summarize_claude_reads(path, logs)])
+            self.assertEqual(shared[0]["cwd_project"], "BirdLog")
+
+
+class UnitsSavedWithOlderWeights(unittest.TestCase):
+    def _units(self, saved, now_used, **extra):
+        reading = {"provider": "claude", "at": NOW, "source": "manual", "session_left": 50.0,
+                   "session_resets_at": NOW + 3600, "units": saved, **extra}
+        with tempfile.TemporaryDirectory() as tmp:
+            (Path(tmp) / "readings.jsonl").write_text(json.dumps(reading) + "\n", encoding="utf-8")
+            record_readings(Path(tmp), "claude", [], [(NOW - 60, now_used)])
+            return load_readings(Path(tmp))[0]["units"]
+
+    def test_older_units_are_counted_again_once(self):
+        self.assertEqual(self._units(20.0, 12.5), 12.5)
+        self.assertEqual(self._units(20.0, 12.5, unit_rules=CLAUDE_UNIT_RULES), 20.0)
+
+    def test_a_count_from_logs_that_aged_out_is_kept(self):
+        self.assertEqual(self._units(20.0, 5.0), 20.0)
 
 
 class CheckCatchesBroadAsks(unittest.TestCase):

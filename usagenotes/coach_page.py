@@ -105,7 +105,10 @@ const manyJobs = t => {
 };
 function gaps(text) {
   text = text.replace(/\u2019/g, "'");
-  const long = text.length >= P.longChars || text.split('\n').length >= P.longLines;
+  const fence = /```[\s\S]*?(?:```|$)/g;
+  const fenced = (text.match(fence) || []).some(b => b.length >= P.longChars);
+  const long = fenced || text.length >= P.longChars || text.split('\n').length >= P.longLines;
+  if (fenced) text = text.replace(fence, b => b.length >= 200 ? ' ' : b);  // grade the request, not the pasted code
   const q = isQuestion(text);
   const open = all('open', text).filter(w => !(q && (w === 'anything' || w === 'everything')));
   const vague = q ? [] : all('vague', text);
@@ -115,7 +118,7 @@ function gaps(text) {
   if (!q && !re('finish').test(text) && (vague.length || open.length || re('broad').test(text) ||
       (text.trim().length >= P.smallChars && !re('smallHint').test(text))))
     out.no_finish = vague.length ? '"' + vague[0] + '" cannot be checked. Add "Done when ...".' : 'No finish line. Add "Done when ...".';
-  if (!long && manyJobs(text)) out.multi_job = 'Several jobs. Give each large one its own chat.';
+  if ((!long || fenced) && manyJobs(text)) out.multi_job = 'Several jobs. Give each large one its own chat.';
   if (long) out.long_paste = 'Long paste. Point to the file and lines instead.';
   return out;
 }

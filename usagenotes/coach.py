@@ -207,6 +207,8 @@ def _group(chats: list[dict[str, Any]]) -> dict[str, Any]:
 
 def _excerpt(text: str) -> str:
     """A short, scrubbed piece of one request. Never the whole of a long one."""
+    # Logs can hold half of an emoji, which cannot be written to a file.
+    text = text.encode("utf-8", errors="replace").decode("utf-8")
     return sanitize_label(_FILE_REF_RE.sub("[file]", text), max_len=EXAMPLE_CHARS).replace("\u2026", "...")
 
 

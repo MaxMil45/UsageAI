@@ -307,14 +307,10 @@ def _warm_claude_caches(
                     if not raw:
                         continue
                     has_msg = b'"message"' in raw
-                    if has_msg:
-                        want_p = p_acc is not None
-                        want_a = a_acc is not None
-                        want_r = r_acc is not None
-                    else:
-                        want_a = False
-                        want_p = p_acc is not None and p_acc.wants_bytes(raw)
-                        want_r = r_acc is not None and (not r_acc.cwd_seen) and (b'"cwd"' in raw)
+                    # Each reader picks its own rows, so one shared pass gives what separate passes give.
+                    want_p = p_acc is not None and p_acc.wants_bytes(raw)
+                    want_a = a_acc is not None and a_acc.wants_bytes(raw)
+                    want_r = r_acc is not None and r_acc.wants_bytes(raw)
                     if not (want_p or want_a or want_r):
                         continue
                     try:

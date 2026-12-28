@@ -24,6 +24,8 @@ from .cache import (
 )
 
 HITS_CACHE_RULES = 1
+CLAUDE_UNIT_RULES = 2  # raise it when Claude price weights change, so saved units are counted again
+MAX_UNIT_DROP = 2.0 / 1.25  # rule 2 counts a 5-minute cache write 1.25x, before it was 2x
 
 HOUR = 3600
 WINDOW = 5 * HOUR  # assumed session length
@@ -347,9 +349,14 @@ def record_readings(
         if previous_reset is not None and since < previous_reset <= r["at"]:
             since = previous_reset
         used = _used(steps, since, r["at"])
-        # Logs can lag or age out, so never replace a fuller count with a smaller one.
-        if used > float(r.get("units") or 0.0):
+        saved = float(r.get("units") or 0.0)
+        # Logs can lag or age out, so never replace a fuller count with a smaller one. The exception is
+        # a count saved with older weights, when the drop is no larger than the new weights explain.
+        old_rules = provider == "claude" and r.get("unit_rules") != CLAUDE_UNIT_RULES
+        if used > saved or (old_rules and 0 < used and saved <= used * MAX_UNIT_DROP + 0.1):
             r["units"] = round(used, 1)
+            if provider == "claude":
+                r["unit_rules"] = CLAUDE_UNIT_RULES
             changed = True
         previous_reset = reset or previous_reset
     if readings and (changed or not (data_dir / "readings.jsonl").exists()):
