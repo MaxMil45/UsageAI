@@ -9,8 +9,10 @@ from typing import Any
 from .actions import MIN_CHATS as ACTION_MIN_CHATS, advice as action_advice
 from .forecast import _fmt_pct as _fc_pct, _fmt_tok as _fc_tok
 from .insights import fmt_share, job_cost_lines, warning_lines
+from .overview import overview_html
 from .plan import PACE, STOP_AT, UNKNOWN, _fmt_pct, count_text, fast_drop_text, model_range_text
 from .repeats import HONESTY_NOTE as REPEAT_HONESTY_NOTE
+from .reread import format_what_if_effect
 
 from .cache import atomic_write_text
 
@@ -245,7 +247,7 @@ def render_html(snapshot: dict[str, Any], notes_stats: dict[str, int] | None = N
     if g["available"]:
         t5 = g["tokens_5h"]
         tp = g["tokens_period"]
-        cost_txt = f" · ~${g['summary_cost_usd']:.2f} API-equiv ({_esc(g['summary_days'])})" if g.get("summary_cost_usd") is not None else ""
+        cost_txt = f" · ~${g['summary_cost_usd']:.2f} at API list price ({_esc(g['summary_days'])})" if g.get("summary_cost_usd") is not None else ""
         tiles.append(
             f"<div class='tile'>"
             f"<div><strong>Gemini tokens</strong></div>"
@@ -276,22 +278,26 @@ def render_html(snapshot: dict[str, Any], notes_stats: dict[str, int] | None = N
     if cw["total"] > 0:
         where_win_html = (
             "<div class='note'><strong>Current Claude 5-hour window</strong> (estimate)</div>"
-            + _render_thread_table("Threads (current window)", cw["by_thread"][:8], "u")
-            + _render_simple_table("Kind of work (current window)", cw["by_kind"], "u")
+            + _render_thread_table("Threads (current window)", cw["by_thread"][:8], "est. units")
+            + _render_simple_table("Kind of work (current window)", cw["by_kind"], "est. units")
         )
 
+    has_gemini_cw = any(int(r.get("cache_create") or 0) > 0 for r in (gp.get("by_model") or []))
     gemini_rows = []
     for r in gp.get("by_model") or []:
+        cw_cell = f"<td class='num'>{_fmt_toks(int(r.get('cache_create') or 0))}</td>" if has_gemini_cw else ""
         gemini_rows.append(
             f"<tr><td>{_esc(r['model'])}</td>"
             f"<td class='num'>{_fmt_toks(r['input'])}</td>"
             f"<td class='num'>{_fmt_toks(r['cache_read'])}</td>"
+            f"{cw_cell}"
             f"<td class='num'>{_fmt_toks(r['output'])}</td>"
             f"<td class='num'>{r['pct']:.0f}%</td></tr>"
         )
+    cw_head = "<th class='num'>Cache write</th>" if has_gemini_cw else ""
     gemini_table = (
         "<h3>Gemini / Antigravity models (" + f"{days}d, includes non-Gemini models run inside Antigravity)</h3>"
-        "<div class='table-wrap'><table><thead><tr><th>Model</th><th class='num'>In</th><th class='num'>Cache read</th><th class='num'>Out</th><th class='num'>Share</th></tr></thead>"
+        f"<div class='table-wrap'><table><thead><tr><th>Model</th><th class='num'>In</th><th class='num'>Cache read</th>{cw_head}<th class='num'>Out</th><th class='num'>Share</th></tr></thead>"
         f"<tbody>{''.join(gemini_rows)}</tbody></table></div>"
         if gemini_rows
         else "<p class='sub'>No Gemini/Antigravity model rows in this range.</p>"
@@ -307,13 +313,13 @@ def render_html(snapshot: dict[str, Any], notes_stats: dict[str, int] | None = N
         ) or "—"
         oc_rows.append(
             f"<tr><td>{_esc(r['project'])}</td>"
-            f"<td class='num'>{r['claude_units']:.2f} u</td>"
-            f"<td class='num'>{r['codex_units']:.2f} M</td>"
+            f"<td class='num'>{r['claude_units']:.2f} est. units</td>"
+            f"<td class='num'>{r['codex_units']:.2f} weighted M</td>"
             f"<td class='num'>{r['merged_prs']}</td>"
             f"<td>{pr_links}</td></tr>"
         )
     outcomes_table = (
-        "<div class='table-wrap'><table><thead><tr><th>Project</th><th class='num'>Claude (est.)</th><th class='num'>ChatGPT (wtd)</th><th class='num'>Merged PRs</th><th>PRs</th></tr></thead>"
+        "<div class='table-wrap'><table><thead><tr><th>Project</th><th class='num'>Claude (est. units)</th><th class='num'>ChatGPT (weighted M)</th><th class='num'>Merged PRs</th><th>PRs</th></tr></thead>"
         f"<tbody>{''.join(oc_rows)}</tbody></table></div>"
         if oc_rows
         else "<p class='sub'>No project usage or merged PRs in this range.</p>"
@@ -353,7 +359,7 @@ def render_html(snapshot: dict[str, Any], notes_stats: dict[str, int] | None = N
         )
         o_rows = "".join(
             f"<tr><td>{_esc(o['label'])}</td><td class='num'>{o['chats']}</td><td class='num'>{o['median_steps']}</td>"
-            f"<td class='num'>{o['median_units']:.2f} u</td><td class='num'>{o['share_pct']:.0f}%</td></tr>"
+            f"<td class='num'>{o['median_units']:.2f} est. units</td><td class='num'>{o['share_pct']:.0f}%</td></tr>"
             for o in data["openings"]
         )
         return (
@@ -400,11 +406,29 @@ def render_html(snapshot: dict[str, Any], notes_stats: dict[str, int] | None = N
             else f"Room for about {p['room_pct']:.0f}% of a session"
             + (", held back by the week." if p["limit"] == "week" else ".")
         )
+        week_txt = ""
+        if p.get("week_left") is not None:
+            since_w = p.get("week_since_pct")
+            read_w = p.get("week_read_left")
+            if since_w is not None and since_w >= 0.5 and read_w is not None:
+                week_txt = (
+                    f" Week: ~{p['week_left']:.0f}% left "
+                    f"(Now shows the unadjusted {100 - read_w:.0f}% used reading; "
+                    f"~{since_w:.0f} pts est. used since)"
+                )
+            else:
+                week_txt = f" Week: {p['week_left']:.0f}% left ({100 - p['week_left']:.0f}% used, same as Now)"
+            if p.get("week_pace"):
+                week_txt += f" — {PACE[p['week_pace']]}."
+            else:
+                week_txt += "."
+        elif p.get("week_pace"):
+            week_txt = f" Week: {PACE[p['week_pace']]}."
         block = (
             f"<h3>{_esc(p['label'])}</h3><p>"
             + _esc(summary)
             + _esc(stop_txt)
-            + (f" Week: {_esc(PACE[p['week_pace']])}." if p["week_pace"] else "")
+            + _esc(week_txt)
             + (" Use this one first, its session resets soon." if p["use_first"] else "")
             + "</p>"
         )
@@ -662,7 +686,7 @@ def render_html(snapshot: dict[str, Any], notes_stats: dict[str, int] | None = N
             )
         share_table = (
             "<div class='table-wrap'><table><thead><tr>"
-            "<th>Token type</th><th class='num'>Ratio</th><th class='num'>Tokens</th><th class='num'>Est. cost share</th>"
+            "<th>Token type</th><th class='num'>Price weight</th><th class='num'>Tokens</th><th class='num'>Est. cost share</th>"
             f"</tr></thead><tbody>{''.join(share_rows)}</tbody></table></div>"
         )
 
@@ -681,8 +705,9 @@ def render_html(snapshot: dict[str, Any], notes_stats: dict[str, int] | None = N
         )
 
         st_info = rr.get("starting_text") or {}
+        st_scope = "main chat" if st_info.get("scope") == "main chats" else "chat"
         st_line = (
-            f"<p><strong>Starting text (first step of each {_esc(st_info.get('scope', 'chats'))}):</strong> "
+            f"<p><strong>Starting text (first step of each {_esc(st_scope)}):</strong> "
             f"median <strong>{_fmt_toks(int(st_info.get('median_tokens') or 0))}</strong> tokens "
             f"(range {_fmt_toks(int(st_info.get('min_tokens') or 0))}–{_fmt_toks(int(st_info.get('max_tokens') or 0))}, "
             f"{int(st_info.get('chats_counted') or 0)} counted) · "
@@ -710,9 +735,7 @@ def render_html(snapshot: dict[str, Any], notes_stats: dict[str, int] | None = N
 
         wi_rows = []
         for w in rr.get("what_if") or []:
-            sav_lo = float(w["savings_low_pct"])
-            sav_hi = float(w["savings_high_pct"])
-            sav_txt = f"{sav_lo:+.1f}% to {sav_hi:+.1f}%"
+            sav_txt = format_what_if_effect(w["savings_low_pct"], w["savings_high_pct"])
             sum_txt = f"{w['summary_cost_low']:.2f}–{w['summary_cost_high']:.2f}"
             sr_txt = f"{w['summary_reread_low']:.2f}–{w['summary_reread_high']:.2f}"
             cmp_txt = f"{w['compactions_low']}–{w['compactions_high']}"
@@ -728,7 +751,7 @@ def render_html(snapshot: dict[str, Any], notes_stats: dict[str, int] | None = N
         wi_table = (
             "<div class='table-wrap'><table><thead><tr>"
             "<th>Shorten at</th><th class='num'>Actual</th><th class='num'>Est. range</th>"
-            "<th class='num'>Change range</th><th class='num'>Summaries</th>"
+            "<th class='num'>Est. cost effect</th><th class='num'>Summaries</th>"
             "<th class='num'>Make summary</th><th class='num'>Re-read summary</th>"
             f"</tr></thead><tbody>{''.join(wi_rows)}</tbody></table></div>"
         )
@@ -748,7 +771,7 @@ def render_html(snapshot: dict[str, Any], notes_stats: dict[str, int] | None = N
             f"</div>"
             f"{st_line}"
             f"<h3>Top 10 chats with most re-reading</h3>{top_table}"
-            f"<h3>What if chats had been shortened? (units include summaries)</h3>{wi_table}"
+            f"<h3>What if chats had been shortened? (includes summary cost)</h3>{wi_table}"
             f"</div>"
         )
     wi_method = (rr_all.get("claude") or rr_all.get("codex") or rr_all.get("antigravity") or {}).get("what_if_method") or ""
@@ -809,7 +832,7 @@ def render_html(snapshot: dict[str, Any], notes_stats: dict[str, int] | None = N
             proj_table = (
                 "<div class='table-wrap'><table><thead><tr>"
                 "<th>Project</th><th class='num'>Chats</th><th class='num'>Same text</th>"
-                "<th class='num'>Repeated</th><th class='num'>Approx. tok</th>"
+                "<th class='num'>Repeated</th><th class='num'>Approx. tokens</th>"
                 f"</tr></thead><tbody>{''.join(proj_rows)}</tbody></table></div>"
                 if proj_rows
                 else "<p class='sub'>No project rows in this range.</p>"
@@ -827,7 +850,7 @@ def render_html(snapshot: dict[str, Any], notes_stats: dict[str, int] | None = N
                 )
             files_table = (
                 "<div class='table-wrap'><table><thead><tr>"
-                "<th>File</th><th class='num'>Repeated</th><th class='num'>Approx. tok</th>"
+                "<th>File</th><th class='num'>Repeated</th><th class='num'>Approx. tokens</th>"
                 f"</tr></thead><tbody>{''.join(file_rows)}</tbody></table></div>"
                 if file_rows
                 else "<p class='sub'>No file had the same text read more than once in this range.</p>"
@@ -883,9 +906,9 @@ def render_html(snapshot: dict[str, Any], notes_stats: dict[str, int] | None = N
     models_effort_table = (
         "<div class='table-wrap'><table><thead><tr>"
         "<th>Provider</th><th>Model</th><th>Effort</th><th class='num'>Jobs</th>"
-        "<th class='num'>Med. in</th><th class='num'>Med. cache read</th>"
-        "<th class='num'>Med. cache write</th><th class='num'>Med. out</th>"
-        "<th class='num'>Med. active</th><th class='num'>Med. turns</th>"
+        "<th class='num'>Median in</th><th class='num'>Median cache read</th>"
+        "<th class='num'>Median cache write</th><th class='num'>Median out</th>"
+        "<th class='num'>Median active</th><th class='num'>Median turns</th>"
         f"</tr></thead><tbody>{''.join(me_rows)}</tbody></table></div>"
         if me_rows
         else "<p class='sub'>No job records in this range.</p>"
@@ -899,7 +922,7 @@ def render_html(snapshot: dict[str, Any], notes_stats: dict[str, int] | None = N
         proj_txt = j.get("project") or "Unknown"
         psrc = j.get("project_source") or ""
         sb = f"{j['sent_back']}" if j.get("sent_back") is not None else "—"
-        unit_sym = "u" if j["provider"] == "claude" else "M"
+        unit_sym = "est. units" if j["provider"] == "claude" else "weighted M"
         job_rows.append(
             f"<tr><td><code>{_esc(j['job_id'])}</code></td>"
             f"<td>{_esc(j['date'])}</td>"
@@ -931,10 +954,12 @@ def render_html(snapshot: dict[str, Any], notes_stats: dict[str, int] | None = N
   <p class="sub">Local snapshot generated {_esc(snapshot['generated_text'])} · last {days} days · nothing leaves this computer.</p>
 </header>
 
+{overview_html(snapshot)}
+
 <section id="now">
   <h2>Now</h2>
   <div class="grid">{''.join(tiles)}</div>
-  <p class="sub">Warnings show at <strong>60%</strong> (heads up) and <strong>80%</strong> (near limit). Claude use is weighted by list price, so 1 unit (u) is not 1 token.</p>
+  <p class="sub">Warnings show at <strong>60%</strong> (heads up) and <strong>80%</strong> (near limit). Estimated units adjust tokens by approximate list price (cache reads count much less than new text or replies), so 1 estimated unit is not 1 token.</p>
 </section>
 
 <section id="plan">
@@ -963,15 +988,15 @@ def render_html(snapshot: dict[str, Any], notes_stats: dict[str, int] | None = N
   <h2>Where it went</h2>
   {where_win_html}
   <div class="grid">
-    <div>{_render_simple_table(f'Claude by project ({days}d, est.)', cp['by_project'], 'u')}</div>
-    <div>{_render_simple_table(f'Claude by model ({days}d, est.)', cp['by_model'], 'u')}</div>
+    <div>{_render_simple_table(f'Claude by project ({days}d, est.)', cp['by_project'], 'est. units')}</div>
+    <div>{_render_simple_table(f'Claude by model ({days}d, est.)', cp['by_model'], 'est. units')}</div>
   </div>
-  {_render_thread_table(f'Claude largest threads ({days}d, est.)', cp['by_thread'], 'u')}
-  {_render_simple_table(f'Claude kind of work ({days}d, est.)', cp['by_kind'], 'u')}
+  {_render_thread_table(f'Claude largest threads ({days}d, est.)', cp['by_thread'], 'est. units')}
+  {_render_simple_table(f'Claude kind of work ({days}d, est.)', cp['by_kind'], 'est. units')}
   <div class="note"><strong>How kind of work is labeled:</strong><ul class="compact">{rules_html}</ul></div>
   <div class="grid">
-    <div>{_render_simple_table(f'ChatGPT/Codex by project ({days}d, wtd M tok)', xp['by_project'], 'M')}</div>
-    <div>{_render_simple_table(f'ChatGPT/Codex by model ({days}d, wtd M tok)', xp['by_model'], 'M')}</div>
+    <div>{_render_simple_table(f'ChatGPT/Codex by project ({days}d, price-weighted M tokens)', xp['by_project'], 'weighted M')}</div>
+    <div>{_render_simple_table(f'ChatGPT/Codex by model ({days}d, price-weighted M tokens)', xp['by_model'], 'weighted M')}</div>
   </div>
   {gemini_table}
 </section>

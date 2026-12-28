@@ -435,7 +435,7 @@ def _allowance_rows(
             used = 100.0 - state["week_left"]
             reset = state["week_resets_at"]
             add(f"{name} week", f"{used:.0f}% used", used, False,
-                [f"Real reading, {ago(now - state['week_at'])} old. No estimated use added."],
+                [f"Real reading, {ago(now - state['week_at'])} old ({state['week_left']:.0f}% left). No estimated use added."],
                 reset, pace_for(used, reset, 7 * 24 * HOUR) if reset else None)
     return rows
 
@@ -597,6 +597,7 @@ def _breakdown_rows(
     return {
         "total": round(total, 2),
         "by_project": [{"key": k, **_share(v)} for k, v in by_project.most_common(limit)],
+        "by_project_all": [{"key": k, **_share(v)} for k, v in by_project.most_common()],
         "by_thread": [
             {"session_id": sid, "title": title, "project": proj, **_share(v)}
             for (sid, title, proj), v in by_thread.most_common(limit)
@@ -661,9 +662,13 @@ def _breakdown_gemini(gemini_data: dict[str, Any]) -> dict[str, Any]:
     rows = []
     total_tok = 0
     for model, d in by_model_raw.items():
-        toks = int(d["input"]) + int(d["cache_read"]) + int(d["output"])
+        inp = int(d.get("input") or 0)
+        cr = int(d.get("cache_read") or 0)
+        cc = int(d.get("cache_create") or 0)
+        out = int(d.get("output") or 0)
+        toks = inp + cr + cc + out
         total_tok += toks
-        rows.append((model, toks, int(d["input"]), int(d["cache_read"]), int(d["output"]), int(d["calls"])))
+        rows.append((model, toks, inp, cr, cc, out, int(d.get("calls") or 0)))
     rows.sort(key=lambda item: item[1], reverse=True)
     return {
         "total_tokens": total_tok,
@@ -673,11 +678,12 @@ def _breakdown_gemini(gemini_data: dict[str, Any]) -> dict[str, Any]:
                 "total_tokens": t,
                 "input": i,
                 "cache_read": cr,
+                "cache_create": cc,
                 "output": o,
                 "calls": c,
                 "pct": round((100.0 * t / total_tok) if total_tok > 0 else 0.0, 1),
             }
-            for m, t, i, cr, o, c in rows[:12]
+            for m, t, i, cr, cc, o, c in rows[:12]
         ],
     }
 
@@ -953,7 +959,7 @@ def build_jobs(
                 **_job_times_and_prs(first_ts, last_ts, active_s, active_src, now, tied_prs, mark),
                 "words": sess.get("words") or {},
                 "mark": mark,
-                "unit_label": "weighted M tok",
+                "unit_label": "price-weighted M tokens",
             }
         )
 
@@ -1037,7 +1043,7 @@ def build_jobs(
                     **_job_times_and_prs(first_ts, last_ts, active_s, active_src, now, tied_prs, mark),
                     "words": {},
                     "mark": mark,
-                    "unit_label": "weighted M tok",
+                    "unit_label": "price-weighted M tokens",
                 }
             )
 
@@ -1254,8 +1260,14 @@ def analyze_outcomes(
     merged_prs: dict[str, Any],
     marks: dict[str, Any],
 ) -> dict[str, Any]:
-    claude_proj = {r["key"].lower(): (r["key"], r["value"]) for r in claude_period_bd.get("by_project") or []}
-    codex_proj = {r["key"].lower(): (r["key"], r["value"]) for r in codex_period_bd.get("by_project") or []}
+    claude_src = claude_period_bd.get("by_project_all")
+    if claude_src is None:
+        claude_src = claude_period_bd.get("by_project") or []
+    codex_src = codex_period_bd.get("by_project_all")
+    if codex_src is None:
+        codex_src = codex_period_bd.get("by_project") or []
+    claude_proj = {r["key"].lower(): (r["key"], r["value"]) for r in claude_src}
+    codex_proj = {r["key"].lower(): (r["key"], r["value"]) for r in codex_src}
     pr_proj = merged_prs.get("by_project") or {}
 
     all_keys = sorted(set(claude_proj) | set(codex_proj) | set(pr_proj))

@@ -13,7 +13,17 @@ import statistics
 from pathlib import Path
 from typing import Any, Iterable
 
-from .cache import atomic_write_json, atomic_write_text
+from .cache import (
+    atomic_write_json,
+    atomic_write_text,
+    get_cached_entry,
+    load_cache,
+    prune_cache,
+    put_cached_entry,
+    save_cache,
+)
+
+HITS_CACHE_RULES = 1
 
 HOUR = 3600
 WINDOW = 5 * HOUR  # assumed session length
@@ -70,36 +80,75 @@ def parse_limit_message(text: str, at: float) -> tuple[bool, int | None]:
     return True, int(at + seconds)
 
 
-def scan_antigravity_hits(gemini_dir: Path, now: float) -> list[tuple[float, int]]:
+def _scan_antigravity_hit_file(path: Path) -> list[list[Any]]:
+    found: list[list[Any]] = []
+    with open(path, encoding="utf-8", errors="replace") as fh:
+        for line in fh:
+            if "RESOURCE_EXHAUSTED" not in line:
+                continue
+            try:
+                obj = json.loads(line)
+                if obj.get("status") != "ERROR":
+                    continue
+                stamp = str(obj["created_at"]).replace("Z", "+00:00")
+                at = dt.datetime.fromisoformat(stamp).timestamp()
+            except (ValueError, KeyError, AttributeError):
+                continue
+            is_limit, resets_at = parse_limit_message(str(obj.get("error") or ""), at)
+            if is_limit and resets_at:
+                found.append([at, resets_at])
+    return found
+
+
+def scan_antigravity_hits(gemini_dir: Path, now: float, *, data_dir: Path | None = None) -> list[tuple[float, int]]:
     """Return (hit_time, reset_time) from Antigravity error entries (read-only).
 
     Only entries the tool itself marked as errors count, not chat text quoting one.
+    When `data_dir` is provided, unchanged files are read from `data/gemini_hits_cache.json`.
     """
     found: list[tuple[float, int]] = []
     brain = gemini_dir / "brain"
     if not brain.exists():
         return found
+    cache: dict[str, Any] | None = None
+    cache_path: Path | None = None
+    dirty = False
+    live: set[str] = set()
+    if data_dir is not None:
+        cache_path = data_dir / "gemini_hits_cache.json"
+        cache = load_cache(cache_path)
+        if cache.get("rules") != HITS_CACHE_RULES:
+            cache = {"files": {}, "rules": HITS_CACHE_RULES}
+            dirty = True
+    cutoff = now - LOG_LOOKBACK
     for path in brain.rglob("*.jsonl"):
         try:
-            if path.stat().st_mtime < now - LOG_LOOKBACK:
+            if path.stat().st_mtime < cutoff:
                 continue
-            with open(path, encoding="utf-8", errors="replace") as fh:
-                for line in fh:
-                    if "RESOURCE_EXHAUSTED" not in line:
-                        continue
-                    try:
-                        obj = json.loads(line)
-                        if obj.get("status") != "ERROR":
-                            continue
-                        stamp = str(obj["created_at"]).replace("Z", "+00:00")
-                        at = dt.datetime.fromisoformat(stamp).timestamp()
-                    except (ValueError, KeyError, AttributeError):
-                        continue
-                    is_limit, resets_at = parse_limit_message(str(obj.get("error") or ""), at)
-                    if is_limit and resets_at:
-                        found.append((at, resets_at))
+            if cache is not None:
+                cached, sig = get_cached_entry(cache, path)
+                if sig is None:
+                    continue
+                live.add(sig[0])
+                if isinstance(cached, list):
+                    for pair in cached:
+                        if isinstance(pair, list) and len(pair) == 2:
+                            found.append((float(pair[0]), int(pair[1])))
+                    continue
+                hits = _scan_antigravity_hit_file(path)
+                put_cached_entry(cache, sig, hits)  # type: ignore[arg-type]
+                dirty = True
+            else:
+                hits = _scan_antigravity_hit_file(path)
+            for pair in hits:
+                found.append((float(pair[0]), int(pair[1])))
         except OSError:
             continue
+    if cache is not None and cache_path is not None:
+        before_len = len(cache["files"])
+        prune_cache(cache, live)
+        if dirty or len(cache["files"]) != before_len or not cache_path.exists():
+            save_cache(cache_path, cache)
     return sorted(found)
 
 
@@ -248,12 +297,18 @@ def _identity(r: dict) -> tuple:
 
 
 def record_readings(
-    data_dir: Path, provider: str, new: Iterable[dict[str, Any]], steps: Steps
+    data_dir: Path,
+    provider: str,
+    new: Iterable[dict[str, Any]],
+    steps: Steps,
+    *,
+    existing_readings: list[dict[str, Any]] | None = None,
 ) -> list[dict[str, Any]]:
     """Archive distinct checks, returning the original calibration sample only."""
-    readings = load_readings(data_dir)
+    readings = existing_readings if existing_readings is not None else load_readings(data_dir)
     shown = _last_display(data_dir, provider)
     seen = {_identity(r) for r in readings if r["provider"] == provider}
+    changed = False
     for item in new:
         if item["source"] in (*_EXACT, "meter"):
             identity = _identity(item)
@@ -262,6 +317,7 @@ def record_readings(
             seen.add(identity)
             before = shown if shown and shown["shown_at"] < item["at"] else None
             readings.append(dict(item, shown=before))
+            changed = True
             continue
         key = item.get("session_resets_at") or item["at"]
         if any(
@@ -272,6 +328,7 @@ def record_readings(
         ):
             continue
         readings.append(dict(item))
+        changed = True
     readings.sort(key=lambda r: r["at"])
     # Keep historical checks out of calibration. The live Codex meter is added by analyze_now.
     active = []
@@ -293,24 +350,45 @@ def record_readings(
         # Logs can lag or age out, so never replace a fuller count with a smaller one.
         if used > float(r.get("units") or 0.0):
             r["units"] = round(used, 1)
+            changed = True
         previous_reset = reset or previous_reset
-    if readings:
+    if readings and (changed or not (data_dir / "readings.jsonl").exists()):
         atomic_write_text(data_dir / "readings.jsonl", "".join(json.dumps(r) + "\n" for r in readings))
     return active
 
 
-def sync_t3(data_dir: Path, t3_dir: Path, provider: str, steps: Steps, now: float) -> list[dict[str, Any]]:
+def sync_t3(
+    data_dir: Path,
+    t3_dir: Path,
+    provider: str,
+    steps: Steps,
+    now: float,
+    *,
+    existing_readings: list[dict[str, Any]] | None = None,
+) -> list[dict[str, Any]]:
     """Store what T3 Code last saw, if anything. Returns this provider's readings."""
     found = read_t3_reading(t3_dir, provider, now)
-    return record_readings(data_dir, provider, [found] if found else [], steps)
+    return record_readings(data_dir, provider, [found] if found else [], steps, existing_readings=existing_readings)
 
 
-def sync_gemini(data_dir: Path, gemini_dir: Path, gemini_data: dict[str, Any], now: float) -> list[dict[str, Any]]:
-    new = [limit_hit("gemini", at, reset, "log") for at, reset in scan_antigravity_hits(gemini_dir, now)]
-    return record_readings(data_dir, "gemini", new, gemini_steps(gemini_data))
+def sync_gemini(
+    data_dir: Path,
+    gemini_dir: Path,
+    gemini_data: dict[str, Any],
+    now: float,
+    *,
+    existing_readings: list[dict[str, Any]] | None = None,
+) -> list[dict[str, Any]]:
+    new = [limit_hit("gemini", at, reset, "log") for at, reset in scan_antigravity_hits(gemini_dir, now, data_dir=data_dir)]
+    return record_readings(data_dir, "gemini", new, gemini_steps(gemini_data), existing_readings=existing_readings)
 
 
-def sync_claude(data_dir: Path, claude_data: dict[str, Any]) -> list[dict[str, Any]]:
+def sync_claude(
+    data_dir: Path,
+    claude_data: dict[str, Any],
+    *,
+    existing_readings: list[dict[str, Any]] | None = None,
+) -> list[dict[str, Any]]:
     """Store logged Claude hits. The hit time is the last call logged before the reset."""
     steps = claude_steps(claude_data)
     new = []
@@ -318,7 +396,7 @@ def sync_claude(data_dir: Path, claude_data: dict[str, Any]) -> list[dict[str, A
         before = [t for t, _ in steps if reset - WINDOW <= t < reset]
         if before:
             new.append(limit_hit("claude", max(before), int(reset), "log"))
-    return record_readings(data_dir, "claude", new, steps)
+    return record_readings(data_dir, "claude", new, steps, existing_readings=existing_readings)
 
 
 def current_state(readings: list[dict[str, Any]], steps: Steps, now: float) -> dict[str, Any] | None:

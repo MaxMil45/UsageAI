@@ -7,7 +7,7 @@ import statistics
 from typing import Any
 
 from .readings import codex_weight, units_per_pct
-from .reread import claude_weight
+from .reread import claude_cache_write_weighted_tokens, claude_weight
 
 BIG_CHAT = 200_000  # tokens in one chat: time to start a new one
 LONG_CHAT = 100_000  # a chat this large is costly to send again after a pause
@@ -107,6 +107,8 @@ def fmt_share(low: float, high: float) -> str:
     def one(x: float) -> str:
         return f"{x:.1f}" if x < 10 else f"{x:.0f}"
 
+    if low <= 0 < high:
+        return f"up to {one(high)}% of a session"
     return f"{one(low)}-{one(high)}% of a session"
 
 
@@ -158,8 +160,12 @@ def usage_warnings(msgs: list[dict[str, Any]], readings: list[dict[str, Any]], n
             sent_again = min(held, (after.get("input") or 0) + (after.get("cache_create") or 0))
             if after["ts"] - before["ts"] >= PAUSE and held >= LONG_CHAT and sent_again > held / 2:
                 restarts += 1
-                # A cache write counts 2.0 and a cache read 0.1 of an input token.
-                extra += 1.9 * sent_again * claude_weight(after.get("model")) / 1e6
+                # A cache write counts 1.25x (5-min) or 2.0x (1-hour/unsplit) vs 0.1x cache read.
+                cc = int(after.get("cache_create") or 0)
+                c5 = int(after.get("cc_5m") or 0)
+                c1h = int(after.get("cc_1h") or 0)
+                write_mult = (claude_cache_write_weighted_tokens(cc, c5, c1h) / cc) if cc > 0 else 2.0
+                extra += (write_mult - 0.1) * sent_again * claude_weight(after.get("model")) / 1e6
     ratios = units_per_pct(readings)
     return {
         "big_chats": sorted(big, key=lambda b: -b["tokens"]),

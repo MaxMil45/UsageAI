@@ -24,9 +24,11 @@ FOLLOWUP_NOTE = "Fine as a follow-up in a running chat; for a new chat, name the
 # Linear regexes only (no nested quantifiers or wide wildcards) so 200k-char inputs stay fast.
 _URL_RE = re.compile(r"https?://\S+|www\.\S+", re.IGNORECASE)
 _OPEN_PHRASE_RE = re.compile(
-    r"\b(?:continue|carry\s+on|keep\s+going|improve|make\s+it\s+(?:better|the\s+best)|"
+    r"\b(?:continue|carry\s+on|keep\s+going|improve|"
+    r"make\s+(?:it|this|that|(?:my|the)\s+[\w-]+)\s+(?:better|the\s+best)|"
     r"next\s+(?:step|task|thing)s?|what(?:'s|\s+is)\s+next|"
-    r"what\s+should\s+(?:we|i)\s+(?:do\s+)?next|whatever|anything|everything)\b",
+    r"what\s+should\s+(?:we|i)\s+(?:do\s+)?next|whatever|anything|everything|it\s+needs|"
+    r"(?:all\s+(?:the\s+|of\s+the\s+)?|any\s+(?:other\s+)?|make\s+)(?:improvements|fixes|enhancements))\b",
     re.IGNORECASE,
 )
 _QUESTION_OPEN_WORDS = frozenset({"anything", "everything"})
@@ -54,7 +56,8 @@ _COMMON_SLASH_PAIRS = frozenset({
 })
 _TARGET_STOP = (
     r"(?:the|this|that|my|our|your|a|an|it|same|here|whole|entire|current|main|"
-    r"new|old|other|each|every|some|any|small|big|good|bad)"
+    r"new|old|other|each|every|some|any|small|big|good|bad|and|or|to|for|in|on|of|so|is|are|then|with|"
+    r"that|which|at|as|but|if|fully|please|better|nicer|faster|cleaner|look|work)"
 )
 _NAMED_TARGET_RE = re.compile(
     rf"\b(?:repo|repository|project|folder|directory|package|module|app)\s+['\"]?"
@@ -366,6 +369,7 @@ def check_message(
     if not text or not text.strip():
         return {"empty": True, "opening": None, "issue_keys": [], "changes": [],
                 "open_words": [], "paste": None, "lines": ["Nothing to check: the message is empty."]}
+    text = text.replace("\u2019", "'")  # phones and voice typing write curly apostrophes
 
     opening = opening_of(text)
     paste = find_long_paste(text)

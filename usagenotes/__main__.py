@@ -13,14 +13,31 @@ from pathlib import Path
 from typing import Any
 
 from .accuracy import PROVIDERS, codex_checks, recorded_line
-from .actions import action_lines, advice, load_actions, load_gemini_actions
+from .actions import (
+    RULES_VERSION as ACTION_RULES_VERSION,
+    _ClaudeStepsReader,
+    _gemini_transcripts,
+    action_lines,
+    advice,
+    load_actions,
+    load_gemini_actions,
+)
 from .analyze import build_snapshot, exportable_job_record
-from .cache import atomic_write_json, atomic_write_text, load_cache, save_cache
+from .cache import atomic_write_json, atomic_write_text, get_cached_entry, load_cache, put_cached_entry, save_cache
 from .forecast import build_forecast_report, forecast_main, record_forecasts
 from .gh_prs import load_merged_prs
 from .insights import job_cost_lines, warning_lines
 from .notes import update_notes
-from .parsers import load_antigravity_data, load_claude_data, load_codex_data
+from .overview import overview_lines
+from .parsers import (
+    HOUR as PARSER_HOUR,
+    KEEP_DAYS_IN_CACHE as PARSER_KEEP_DAYS,
+    _ClaudeFileParser,
+    list_claude_files,
+    load_antigravity_data,
+    load_claude_data,
+    load_codex_data,
+)
 from .plan import STOP_AT, _safe_print, build_plan, load_provider_notes, note_main, plan_lines
 from .privacy import sanitize_label
 from .readings import (
@@ -36,7 +53,15 @@ from .readings import (
     sync_t3,
 )
 from .report import write_report
-from .repeats import load_repeats, repeat_summary_lines, repeats_main
+from .repeats import (
+    KEEP_DAYS as REPEAT_KEEP_DAYS,
+    RULES_VERSION as REPEAT_RULES_VERSION,
+    _ClaudeReadsReader,
+    load_repeats,
+    repeat_summary_lines,
+    repeats_main,
+)
+from .reread import format_what_if_effect
 from .reviews import load_reviews, review_lines, review_main, summarize
 from .t3_db import load_t3_metadata
 
@@ -77,6 +102,8 @@ def _print_summary(snapshot: dict[str, Any], report_path: Path, notes_stats: dic
     now_info = snapshot["now"]
     print("UsageNotes summary")
     print("------------------")
+    for line in overview_lines(snapshot):
+        print(line)
     for row in now_info["allowance"]:
         tag = " [NEAR LIMIT >=80%]" if row["level"] == "danger" else (" [HEADS UP >=60%]" if row["level"] == "warn" else "")
         resets = f", resets {row['resets_text']}" if row["resets_text"] else ""
@@ -108,9 +135,11 @@ def _print_summary(snapshot: dict[str, Any], report_path: Path, notes_stats: dic
     if g["available"]:
         t5 = g["tokens_5h"]
         tp = g["tokens_period"]
+        cw5 = f", {t5.get('cache_create',0):,} cache write" if t5.get("cache_create") else ""
+        cwp = f", {tp.get('cache_create',0):,} cache write" if tp.get("cache_create") else ""
         print(
-            f"Gemini/Antigravity tokens (5h: {t5.get('input',0)+t5.get('output',0):,} in/out, {t5.get('cache_read',0):,} cached; "
-            f"{snapshot['lookback_days']}d: {tp.get('input',0)+tp.get('output',0):,} in/out)"
+            f"Gemini/Antigravity tokens (5h: {t5.get('input',0)+t5.get('output',0):,} in/out, {t5.get('cache_read',0):,} cached{cw5}; "
+            f"{snapshot['lookback_days']}d: {tp.get('input',0)+tp.get('output',0):,} in/out, {tp.get('cache_read',0):,} cached{cwp})"
         )
     else:
         print("Gemini/Antigravity: usage cache not found")
@@ -125,8 +154,11 @@ def _print_summary(snapshot: dict[str, Any], report_path: Path, notes_stats: dic
         med_k = int(round((st_info.get("median_tokens") or 0) / 1000))
         st_pct = float(st_info.get("share_of_rereading_pct") or 0.0)
         size_txt = ", ".join(f"{b['label']} {b['share_pct']:.0f}%" for b in rr.get("by_chat_size") or [])
-        wi_txt = "; ".join(f"{w['label']} {w['savings_low_pct']:+.0f}%..{w['savings_high_pct']:+.0f}%" for w in rr.get("what_if") or [])
-        print(f"Re-reading ({plabel}, est. ratios only): {shares_txt}")
+        wi_txt = "; ".join(
+            f"{w['label']} {format_what_if_effect(w['savings_low_pct'], w['savings_high_pct'], decimals=0)}"
+            for w in rr.get("what_if") or []
+        )
+        print(f"Re-reading ({plabel}, est. price weights only): {shares_txt}")
         print(f"  by chat size: {size_txt}")
         print(f"  starting text: median ~{med_k}k tokens, {st_pct:.0f}% of re-reading")
         if wi_txt:
@@ -209,6 +241,116 @@ def _reading_main(argv: list[str]) -> int:
     return 0
 
 
+def _warm_claude_caches(
+    claude_dir: Path,
+    claude_files: list[tuple[Path, float]],
+    parser_cache: dict[str, Any],
+    data_dir: Path,
+    now: float,
+    lookback_days: int,
+    *,
+    include_repeats: bool,
+) -> set[str]:
+    """Parse any Claude log missing from 2+ caches in a single file pass.
+
+    Returns cache keys freshly parsed for `parser_cache` so file-scan stats stay accurate.
+    """
+    pre_scanned: set[str] = set()
+    if not claude_files:
+        return pre_scanned
+    act_path = data_dir / "actions_cache.json"
+    act_cache = load_cache(act_path)
+    if act_cache.get("rules") != ACTION_RULES_VERSION:
+        act_cache = {"files": {}, "rules": ACTION_RULES_VERSION}
+    rep_path = data_dir / "claude_repeats_cache.json"
+    rep_cache: dict[str, Any] | None = None
+    if include_repeats:
+        rep_cache = load_cache(rep_path)
+        if rep_cache.get("rules") != REPEAT_RULES_VERSION:
+            rep_cache = {"files": {}, "rules": REPEAT_RULES_VERSION}
+
+    parser_scan_cutoff = now - max(lookback_days, 30) * 24 * PARSER_HOUR
+    parser_keep_cutoff = now - PARSER_KEEP_DAYS * 24 * PARSER_HOUR
+    act_cutoff = now - REPEAT_KEEP_DAYS * 86400
+    act_dirty = False
+    rep_dirty = False
+
+    for fpath, mtime in claude_files:
+        if mtime < act_cutoff and mtime < parser_scan_cutoff:
+            continue
+        p_sig = a_sig = r_sig = None
+        need_p = need_a = need_r = False
+        if mtime >= parser_scan_cutoff:
+            p_data, p_sig = get_cached_entry(parser_cache, fpath)
+            if p_sig is not None and not (p_data is not None and p_data.get("provider") == "claude"):
+                need_p = True
+        if mtime >= act_cutoff:
+            a_data, a_sig = get_cached_entry(act_cache, fpath)
+            if a_sig is not None and a_data is None:
+                need_a = True
+            if rep_cache is not None:
+                r_data, r_sig = get_cached_entry(rep_cache, fpath)
+                if r_sig is not None and r_data is None:
+                    need_r = True
+        if int(need_p) + int(need_a) + int(need_r) < 2:
+            continue
+        try:
+            is_sub = "subagents" in fpath.relative_to(claude_dir).parts
+        except ValueError:
+            is_sub = False
+        p_acc = _ClaudeFileParser(fpath, claude_dir, parser_keep_cutoff) if need_p else None
+        a_acc = _ClaudeStepsReader(is_sub) if need_a else None
+        r_acc = _ClaudeReadsReader(fpath, claude_dir) if need_r else None
+        try:
+            with open(fpath, "rb") as fh:
+                for raw in fh:
+                    if not raw:
+                        continue
+                    has_msg = b'"message"' in raw
+                    if has_msg:
+                        want_p = p_acc is not None
+                        want_a = a_acc is not None
+                        want_r = r_acc is not None
+                    else:
+                        want_a = False
+                        want_p = p_acc is not None and p_acc.wants_bytes(raw)
+                        want_r = r_acc is not None and (not r_acc.cwd_seen) and (b'"cwd"' in raw)
+                    if not (want_p or want_a or want_r):
+                        continue
+                    try:
+                        obj = json.loads(raw.decode("utf-8", errors="replace"))
+                    except ValueError:
+                        continue
+                    if not isinstance(obj, dict):
+                        continue
+                    if want_p and p_acc is not None:
+                        msg_obj = obj.get("message") if has_msg else None
+                        has_usage = isinstance(msg_obj, dict) and ("usage" in msg_obj)
+                        has_rl = b'"rate_limit_info"' in raw and b'"five_hour"' in raw
+                        p_acc.feed(obj, has_rl=has_rl, has_usage=has_usage)
+                    if want_a and a_acc is not None:
+                        a_acc.feed(obj)
+                    if want_r and r_acc is not None:
+                        r_acc.feed(obj)
+        except OSError:
+            continue
+        if p_acc is not None and p_sig is not None:
+            put_cached_entry(parser_cache, p_sig, p_acc.finish())
+            pre_scanned.add(p_sig[0])
+        if a_acc is not None and a_sig is not None:
+            put_cached_entry(act_cache, a_sig, a_acc.finish())
+            act_dirty = True
+        if r_acc is not None and r_sig is not None and rep_cache is not None:
+            put_cached_entry(rep_cache, r_sig, r_acc.finish())
+            rep_dirty = True
+
+    if act_dirty:
+        save_cache(act_path, act_cache)
+    if rep_dirty and rep_cache is not None:
+        save_cache(rep_path, rep_cache)
+    return pre_scanned
+
+
 def load_snapshot(
     args: argparse.Namespace,
     now: float,
@@ -224,22 +366,37 @@ def load_snapshot(
     cache_path = args.data_dir / "cache.json"
     cache = load_cache(cache_path)
 
-    claude_data = load_claude_data(args.claude_dir, cache, now, lookback_days=args.days)
+    claude_files = list_claude_files(args.claude_dir)
+    gemini_transcripts = _gemini_transcripts(args.gemini_dir, args.t3_dir)
+    pre_scanned = _warm_claude_caches(
+        args.claude_dir,
+        claude_files,
+        cache,
+        args.data_dir,
+        now,
+        args.days,
+        include_repeats=include_repeats,
+    )
+
+    claude_data = load_claude_data(
+        args.claude_dir, cache, now, lookback_days=args.days, claude_files=claude_files, pre_scanned_keys=pre_scanned
+    )
     codex_data = load_codex_data(args.codex_dir, cache, now, lookback_days=args.days)
     gemini_data = load_antigravity_data(args.t3_dir, now, lookback_days=args.days)
     t3_meta = load_t3_metadata(args.t3_dir)
     save_cache(cache_path, cache)
+    archive = load_readings(args.data_dir)
     checks = [r for r in codex_checks(codex_data) if r["at"] <= now]
     if checks:
-        record_readings(args.data_dir, "codex", checks, codex_steps(codex_data))
-    sync_claude(args.data_dir, claude_data)
-    sync_gemini(args.data_dir, args.gemini_dir, gemini_data, now)
+        record_readings(args.data_dir, "codex", checks, codex_steps(codex_data), existing_readings=archive)
+    sync_claude(args.data_dir, claude_data, existing_readings=archive)
+    sync_gemini(args.data_dir, args.gemini_dir, gemini_data, now, existing_readings=archive)
     for provider, data, steps_of in (
         ("claude", claude_data, claude_steps),
         ("codex", codex_data, codex_steps),
         ("gemini", gemini_data, gemini_steps),
     ):
-        data["readings"] = sync_t3(args.data_dir, args.t3_dir, provider, steps_of(data), now)
+        data["readings"] = sync_t3(args.data_dir, args.t3_dir, provider, steps_of(data), now, existing_readings=archive)
 
     merged_prs = load_merged_prs(
         data_dir=args.data_dir,
@@ -259,14 +416,15 @@ def load_snapshot(
         lookback_days=args.days,
         t3_meta=t3_meta,
     )
-    archive = load_readings(args.data_dir)
     sessions = [row for row in snapshot["now"]["allowance"] if row["label"].endswith("5 hours")]
     for provider, row in zip(PROVIDERS, sessions):
         row["detail"].append(recorded_line(archive, provider, now))
     if include_reviews:
         snapshot["reviews"] = summarize(load_reviews(args.data_dir))
-    snapshot["actions"] = load_actions(args.claude_dir, args.data_dir, now, args.days)
-    snapshot["gemini_actions"] = load_gemini_actions(args.gemini_dir, args.t3_dir, args.data_dir, now, args.days)
+    snapshot["actions"] = load_actions(args.claude_dir, args.data_dir, now, args.days, claude_files=claude_files)
+    snapshot["gemini_actions"] = load_gemini_actions(
+        args.gemini_dir, args.t3_dir, args.data_dir, now, args.days, transcripts=gemini_transcripts
+    )
     if include_repeats:
         session_projects = {
             str(j["session_id"]): str(j["project"])
@@ -282,6 +440,8 @@ def load_snapshot(
             lookback_days=args.days,
             session_projects=session_projects,
             t3_meta=t3_meta,
+            claude_files=claude_files,
+            transcripts=gemini_transcripts,
         )
     provider_notes = load_provider_notes(args.data_dir)
     readings_by_prov = {
@@ -349,6 +509,11 @@ def main(argv: list[str] | None = None) -> int:
     if argv and argv[0] == "check":
         from .check import check_main
         return check_main(argv[1:], DEFAULT_ROOT / "data")
+
+    # `python -m usagenotes coach` turns your own past requests into what to say instead.
+    if argv and argv[0] == "coach":
+        from .coach import coach_main
+        return coach_main(argv[1:])
 
     # `python -m usagenotes forecast` predicts next-job token use, efficiency, and track record.
     if argv and argv[0] == "forecast":

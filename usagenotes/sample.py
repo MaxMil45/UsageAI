@@ -44,6 +44,7 @@ def _chat(n: int, now: float, rng: random.Random) -> tuple[str, list[dict[str, A
         {"type": "user", "timestamp": _iso(start), "cwd": folder, "message": {"role": "user", "content": request}},
     ]
     again, added = 0, 21_000  # what a chat starts with, before any work
+    file_sizes = {f: rng.randint(1_500, 5_000) for f in files}
     for i in range(steps):
         name = rng.choice(files)
         kind = "Read" if i < len(files) else rng.choice(["Read", "Read", "Edit", "Grep", "Bash", "Bash"])
@@ -53,7 +54,7 @@ def _chat(n: int, now: float, rng: random.Random) -> tuple[str, list[dict[str, A
             "Grep": {"pattern": "total", "path": folder},
             "Bash": {"command": rng.choice(["python -m unittest", "git status", "git diff"])},
         }[kind]
-        size = {"Read": rng.randint(1_500, 5_000), "Edit": 150, "Grep": rng.randint(300, 1_500), "Bash": rng.randint(200, 2_500)}[kind]
+        size = file_sizes[name] if kind == "Read" else {"Edit": 150, "Grep": rng.randint(300, 1_500), "Bash": rng.randint(200, 2_500)}[kind]
         rows.append({
             "type": "assistant", "timestamp": _iso(start + 60 + i * 45), "cwd": folder,
             "message": {
@@ -103,7 +104,8 @@ def sample_main(argv: list[str], run: Callable[[list[str]], int], record: Callab
             job["job_id"]: {"verdict": "not-useful" if job["title"].endswith("Continue") else "useful", "note": "", "marked_at": ""}
             for job in jobs if not job["title"].endswith("Improve the map")
         }), encoding="utf-8")
-        run(report)
+        with contextlib.redirect_stdout(io.StringIO()):
+            run(report)
         html = (root / "data" / "report.html").read_text(encoding="utf-8")
     html = html.replace("<body>", f"<body><p class='sample'>{NOTICE}</p>", 1)
     out = args.data_dir / "sample-report.html"

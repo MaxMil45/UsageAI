@@ -20,6 +20,7 @@ from .privacy import (
     project_name_from_encoded_dir,
     sanitize_label,
 )
+from .reread import claude_cache_write_weighted_tokens
 
 HOUR = 3600
 CLAUDE_MODEL_WEIGHT = {"opus": 1.0, "fable": 2.0, "sonnet": 0.6, "haiku": 0.2}
@@ -173,203 +174,271 @@ def _tool_cmd_preview(inp: Any) -> str:
     return ""
 
 
+def list_claude_files(claude_projects_dir: Path) -> list[tuple[Path, float]]:
+    """Return sorted (path, mtime) pairs for all JSONL logs under claude_projects_dir."""
+    if not claude_projects_dir.exists():
+        return []
+    found: list[tuple[str, float]] = []
+    for root, _, names in os.walk(claude_projects_dir):
+        for name in names:
+            if not name.endswith(".jsonl"):
+                continue
+            full = os.path.join(root, name)
+            try:
+                mtime = os.stat(full).st_mtime
+            except OSError:
+                continue
+            found.append((full, mtime))
+    found.sort(key=lambda item: item[0])
+    return [(Path(p), mtime) for p, mtime in found]
+
+
+class _ClaudeFileParser:
+    """Streaming accumulator for a single Claude JSONL log file."""
+
+    def __init__(self, file_path: Path, claude_projects_dir: Path, cutoff_ts: float) -> None:
+        self.file_path = file_path
+        self.parent_session, self.is_subagent, enc_proj = _claude_path_info(file_path, claude_projects_dir)
+        self.cutoff_ts = cutoff_ts
+        self.project = project_name_from_encoded_dir(enc_proj) if enc_proj else "unknown"
+        self.cwd_seen = False
+        self.title: str | None = None
+        self.agent_name: str | None = None
+        self.slug: str | None = None
+        self._slug_checked = False
+        self.pr_repos: set[str] = set()
+        self.pr_links: dict[str, dict[str, Any]] = {}
+        self.gh_create_tool_ids: set[str] = set()
+        self.folder_counts: collections.Counter[str] = collections.Counter()
+        self.total_tool_calls = 0
+        self.orch_tool_calls = 0
+        self.hits: set[int] = set()
+        self.word_counts: collections.Counter[str] = collections.Counter()
+        self.user_turns = 0
+        self.msgs: dict[str, list[Any]] = {}
+        self.msg_tools: dict[str, list[tuple[str, str]]] = {}
+        self.seen_tool_ids: set[str] = set()
+        self._effort_cache: dict[str, str | None] = {}
+        self._stream_id = file_path.stem if self.is_subagent else self.parent_session
+
+    def wants_bytes(self, raw: bytes) -> bool:
+        if b'"message"' in raw:
+            return True
+        return (
+            (b'"rate_limit_info"' in raw and b'"five_hour"' in raw)
+            or b'"custom-title"' in raw
+            or b'"agent-name"' in raw
+            or b'"pr-link"' in raw
+            or ((not self.cwd_seen) and b'"cwd"' in raw)
+        )
+
+    def _sanitize_effort(self, raw_effort: Any) -> str | None:
+        if not raw_effort:
+            return None
+        key = str(raw_effort)
+        if key in self._effort_cache:
+            return self._effort_cache[key]
+        val = sanitize_label(key, fallback="", max_len=24).lower() or None
+        self._effort_cache[key] = val
+        return val
+
+    def feed(self, obj: dict[str, Any], *, has_rl: bool = True, has_usage: bool = True) -> None:
+        if not self.cwd_seen and obj.get("cwd"):
+            proj_from_cwd = project_name_from_cwd(obj.get("cwd"))
+            if proj_from_cwd != "unknown":
+                self.project = proj_from_cwd
+            self.cwd_seen = True
+
+        if not self._slug_checked and obj.get("slug"):
+            self.slug = sanitize_label(obj.get("slug"), fallback="", max_len=60) or None
+            self._slug_checked = True
+
+        etype = obj.get("type")
+        if etype == "custom-title" and obj.get("customTitle"):
+            self.title = sanitize_label(obj.get("customTitle"), fallback="", max_len=72) or self.title
+        elif etype == "agent-name" and obj.get("agentName"):
+            self.agent_name = sanitize_label(obj.get("agentName"), fallback="", max_len=72) or self.agent_name
+        elif etype == "pr-link":
+            repo = obj.get("prRepository")
+            num = obj.get("prNumber")
+            if isinstance(repo, str) and "/" in repo:
+                repo_s = repo.strip()
+                self.pr_repos.add(repo_s)
+                if num is not None:
+                    try:
+                        num_i = int(num)
+                        url = str(obj.get("prUrl") or f"https://github.com/{repo_s}/pull/{num_i}")
+                        self.pr_links[f"{repo_s.lower()}#{num_i}"] = {
+                            "repo": repo_s,
+                            "number": num_i,
+                            "url": url,
+                            "state": "unknown",
+                            "source": "pr-link",
+                        }
+                    except (TypeError, ValueError):
+                        pass
+
+        if has_rl:
+            _find_rate_limit_hits(obj, self.hits)
+
+        if etype == "user":
+            msg_u = obj.get("message")
+            if self.gh_create_tool_ids and isinstance(msg_u, dict) and isinstance(msg_u.get("content"), list):
+                for blk in msg_u["content"]:
+                    if isinstance(blk, dict) and blk.get("type") == "tool_result":
+                        tid = blk.get("tool_use_id")
+                        if tid in self.gh_create_tool_ids:
+                            rtext = _extract_tool_result_text(blk.get("content"))
+                            for m_pr in _GH_PR_URL_RE.finditer(rtext):
+                                repo_s = m_pr.group(1)
+                                num_i = int(m_pr.group(2))
+                                self.pr_repos.add(repo_s)
+                                self.pr_links[f"{repo_s.lower()}#{num_i}"] = {
+                                    "repo": repo_s,
+                                    "number": num_i,
+                                    "url": m_pr.group(0),
+                                    "state": "unknown",
+                                    "source": "gh_pr_create",
+                                }
+            if (
+                not self.is_subagent
+                and not obj.get("isMeta")
+                and not obj.get("isCompactSummary")
+                and not obj.get("toolUseResult")
+                and not obj.get("sourceToolUseID")
+            ):
+                text = _extract_claude_user_text(msg_u)
+                wc = extract_word_counts(text)
+                if wc:
+                    self.word_counts.update(wc)
+                    self.user_turns += 1
+
+        if has_usage:
+            msg = obj.get("message")
+            if not isinstance(msg, dict):
+                return
+            mid = msg.get("id")
+            usage = msg.get("usage")
+            if not mid or not isinstance(usage, dict):
+                return
+            content = msg.get("content")
+            if isinstance(content, list):
+                tlist = self.msg_tools.setdefault(mid, [])
+                for blk in content:
+                    if isinstance(blk, dict) and blk.get("type") == "tool_use":
+                        tname = str(blk.get("name") or "")
+                        tinp = blk.get("input")
+                        cmd_p = _tool_cmd_preview(tinp)
+                        tlist.append((tname, cmd_p))
+                        tid = blk.get("id")
+                        tool_sig = tid if tid else f"{mid}:{tname}:{len(tlist)}"
+                        if tool_sig not in self.seen_tool_ids:
+                            self.seen_tool_ids.add(tool_sig)
+                            self.total_tool_calls += 1
+                            if _is_orch_tool(tname):
+                                self.orch_tool_calls += 1
+                            _record_tool_folders(tinp, cmd_p, self.folder_counts)
+                            if tid and "gh pr create" in cmd_p.lower():
+                                self.gh_create_tool_ids.add(tid)
+            inp = int(usage.get("input_tokens") or 0)
+            cc = int(usage.get("cache_creation_input_tokens") or 0)
+            cr = int(usage.get("cache_read_input_tokens") or 0)
+            out = int(usage.get("output_tokens") or 0)
+            cc_detail = usage.get("cache_creation")
+            cc_5m = int(cc_detail.get("ephemeral_5m_input_tokens") or 0) if isinstance(cc_detail, dict) else 0
+            cc_1h = int(cc_detail.get("ephemeral_1h_input_tokens") or 0) if isinstance(cc_detail, dict) else 0
+            rec = self.msgs.get(mid)
+            if rec is not None:
+                # Streaming chunks share one message.id; keep the fullest token counts.
+                rec[5] = max(rec[5], inp)
+                rec[6] = max(rec[6], cc)
+                rec[7] = max(rec[7], cr)
+                rec[8] = max(rec[8], out)
+                rec[10] = max(rec[10], cc_5m)
+                rec[11] = max(rec[11], cc_1h)
+                w = _claude_model_weight(rec[2])
+                units_cr = (0.1 * rec[7]) * w / 1e6
+                units_new = (rec[5] + claude_cache_write_weighted_tokens(rec[6], rec[10], rec[11]) + 5.0 * rec[8]) * w / 1e6
+                rec[3] = round(units_new + units_cr, 6)
+                rec[4] = round(units_cr, 6)
+                if not rec[12]:
+                    raw_effort = obj.get("perTurnEffort")
+                    if raw_effort is None:
+                        raw_effort = obj.get("effort")
+                    effort = self._sanitize_effort(raw_effort)
+                    if effort:
+                        rec[12] = effort
+                return
+            ts = _parse_iso_ts(obj.get("timestamp"))
+            if ts is None or ts < self.cutoff_ts:
+                return
+            raw_effort = obj.get("perTurnEffort")
+            if raw_effort is None:
+                raw_effort = obj.get("effort")
+            effort = self._sanitize_effort(raw_effort)
+            model = _short_model_name(msg.get("model"))
+            w = _claude_model_weight(model)
+            units_cr = (0.1 * cr) * w / 1e6
+            units_new = (inp + claude_cache_write_weighted_tokens(cc, cc_5m, cc_1h) + 5.0 * out) * w / 1e6
+            self.msgs[mid] = [
+                mid,
+                ts,
+                model,
+                round(units_new + units_cr, 6),
+                round(units_cr, 6),
+                inp,
+                cc,
+                cr,
+                out,
+                "o",
+                cc_5m,
+                cc_1h,
+                effort,
+                self._stream_id,
+            ]
+
+    def finish(self) -> dict[str, Any]:
+        for mid, rec in self.msgs.items():
+            tools = self.msg_tools.get(mid)
+            if tools:
+                rec[9] = KIND_TO_CODE.get(classify_turn(tools), "o")
+
+        resolved_title = self.title or self.agent_name or self.slug or self.parent_session[:8]
+        return {
+            "provider": "claude",
+            "session_id": self.parent_session,
+            "is_subagent": self.is_subagent,
+            "project": self.project,
+            "title": resolved_title,
+            "pr_repos": sorted(self.pr_repos),
+            "pr_links": list(self.pr_links.values()),
+            "folder_counts": dict(self.folder_counts.most_common(20)),
+            "total_tool_calls": self.total_tool_calls,
+            "orch_tool_calls": self.orch_tool_calls,
+            "hits": sorted(self.hits),
+            "user_turns": self.user_turns,
+            "words": dict(self.word_counts),
+            "msgs": list(self.msgs.values()),
+        }
+
+
 def parse_claude_file(file_path: Path, claude_projects_dir: Path, cutoff_ts: float) -> dict[str, Any]:
     """Stream a single Claude JSONL log file into a compact privacy-safe summary."""
-    parent_session, is_subagent, enc_proj = _claude_path_info(file_path, claude_projects_dir)
-    project = project_name_from_encoded_dir(enc_proj) if enc_proj else "unknown"
-    cwd_seen = False
-    title: str | None = None
-    agent_name: str | None = None
-    slug: str | None = None
-    pr_repos: set[str] = set()
-    pr_links: dict[str, dict[str, Any]] = {}
-    gh_create_tool_ids: set[str] = set()
-    folder_counts: collections.Counter[str] = collections.Counter()
-    total_tool_calls = 0
-    orch_tool_calls = 0
-    hits: set[int] = set()
-    word_counts: collections.Counter[str] = collections.Counter()
-    user_turns = 0
-
-    msgs: dict[str, list[Any]] = {}
-    msg_tools: dict[str, list[tuple[str, str]]] = {}
-    seen_tool_ids: set[str] = set()
-
-    with open(file_path, encoding="utf-8", errors="ignore") as fh:
-        for line in fh:
-            if not line:
+    parser = _ClaudeFileParser(file_path, claude_projects_dir, cutoff_ts)
+    with open(file_path, "rb") as fh:
+        for raw in fh:
+            if not raw or not parser.wants_bytes(raw):
                 continue
-            has_usage = '"usage"' in line
-            has_rl = '"rate_limit_info"' in line and '"five_hour"' in line
-            has_title = '"custom-title"' in line or '"agent-name"' in line
-            has_pr = '"pr-link"' in line
-            has_user = '"type":"user"' in line or '"type": "user"' in line
-            has_tool_res = bool(gh_create_tool_ids) and ('"tool_result"' in line)
-            need_cwd = (not cwd_seen) and ('"cwd"' in line)
-            if not (has_usage or has_rl or has_title or has_pr or has_user or has_tool_res or need_cwd):
-                continue
+            has_usage = b'"usage"' in raw
+            has_rl = b'"rate_limit_info"' in raw and b'"five_hour"' in raw
             try:
-                obj = json.loads(line)
+                obj = json.loads(raw.decode("utf-8", errors="ignore"))
             except ValueError:
                 continue
             if not isinstance(obj, dict):
                 continue
-
-            if not cwd_seen and obj.get("cwd"):
-                proj_from_cwd = project_name_from_cwd(obj.get("cwd"))
-                if proj_from_cwd != "unknown":
-                    project = proj_from_cwd
-                cwd_seen = True
-
-            if slug is None and obj.get("slug"):
-                slug = sanitize_label(obj.get("slug"), fallback="", max_len=60) or None
-
-            etype = obj.get("type")
-            if etype == "custom-title" and obj.get("customTitle"):
-                title = sanitize_label(obj.get("customTitle"), fallback="", max_len=72) or title
-            elif etype == "agent-name" and obj.get("agentName"):
-                agent_name = sanitize_label(obj.get("agentName"), fallback="", max_len=72) or agent_name
-            elif etype == "pr-link":
-                repo = obj.get("prRepository")
-                num = obj.get("prNumber")
-                if isinstance(repo, str) and "/" in repo:
-                    repo_s = repo.strip()
-                    pr_repos.add(repo_s)
-                    if num is not None:
-                        try:
-                            num_i = int(num)
-                            url = str(obj.get("prUrl") or f"https://github.com/{repo_s}/pull/{num_i}")
-                            pr_links[f"{repo_s.lower()}#{num_i}"] = {
-                                "repo": repo_s,
-                                "number": num_i,
-                                "url": url,
-                                "state": "unknown",
-                                "source": "pr-link",
-                            }
-                        except (TypeError, ValueError):
-                            pass
-
-            if has_rl:
-                _find_rate_limit_hits(obj, hits)
-
-            if etype == "user":
-                msg_u = obj.get("message")
-                if gh_create_tool_ids and isinstance(msg_u, dict) and isinstance(msg_u.get("content"), list):
-                    for blk in msg_u["content"]:
-                        if isinstance(blk, dict) and blk.get("type") == "tool_result":
-                            tid = blk.get("tool_use_id")
-                            if tid in gh_create_tool_ids:
-                                rtext = _extract_tool_result_text(blk.get("content"))
-                                for m_pr in _GH_PR_URL_RE.finditer(rtext):
-                                    repo_s = m_pr.group(1)
-                                    num_i = int(m_pr.group(2))
-                                    pr_repos.add(repo_s)
-                                    pr_links[f"{repo_s.lower()}#{num_i}"] = {
-                                        "repo": repo_s,
-                                        "number": num_i,
-                                        "url": m_pr.group(0),
-                                        "state": "unknown",
-                                        "source": "gh_pr_create",
-                                    }
-                if (
-                    not is_subagent
-                    and not obj.get("isMeta")
-                    and not obj.get("isCompactSummary")
-                    and not obj.get("toolUseResult")
-                    and not obj.get("sourceToolUseID")
-                ):
-                    text = _extract_claude_user_text(msg_u)
-                    wc = extract_word_counts(text)
-                    if wc:
-                        word_counts.update(wc)
-                        user_turns += 1
-
-            if has_usage:
-                msg = obj.get("message")
-                if not isinstance(msg, dict):
-                    continue
-                mid = msg.get("id")
-                usage = msg.get("usage")
-                if not mid or not isinstance(usage, dict):
-                    continue
-                content = msg.get("content")
-                if isinstance(content, list):
-                    tlist = msg_tools.setdefault(mid, [])
-                    for blk in content:
-                        if isinstance(blk, dict) and blk.get("type") == "tool_use":
-                            tname = str(blk.get("name") or "")
-                            tinp = blk.get("input")
-                            cmd_p = _tool_cmd_preview(tinp)
-                            tlist.append((tname, cmd_p))
-                            tid = blk.get("id")
-                            tool_sig = tid if tid else f"{mid}:{tname}:{len(tlist)}"
-                            if tool_sig not in seen_tool_ids:
-                                seen_tool_ids.add(tool_sig)
-                                total_tool_calls += 1
-                                if _is_orch_tool(tname):
-                                    orch_tool_calls += 1
-                                _record_tool_folders(tinp, cmd_p, folder_counts)
-                                if tid and "gh pr create" in cmd_p.lower():
-                                    gh_create_tool_ids.add(tid)
-                if mid in msgs:
-                    continue
-                ts = _parse_iso_ts(obj.get("timestamp"))
-                if ts is None or ts < cutoff_ts:
-                    continue
-                inp = int(usage.get("input_tokens") or 0)
-                cc = int(usage.get("cache_creation_input_tokens") or 0)
-                cr = int(usage.get("cache_read_input_tokens") or 0)
-                out = int(usage.get("output_tokens") or 0)
-                cc_detail = usage.get("cache_creation")
-                cc_5m = int(cc_detail.get("ephemeral_5m_input_tokens") or 0) if isinstance(cc_detail, dict) else 0
-                cc_1h = int(cc_detail.get("ephemeral_1h_input_tokens") or 0) if isinstance(cc_detail, dict) else 0
-                model = _short_model_name(msg.get("model"))
-                raw_effort = obj.get("perTurnEffort")
-                if raw_effort is None:
-                    raw_effort = obj.get("effort")
-                effort = sanitize_label(str(raw_effort), fallback="", max_len=24).lower() if raw_effort else None
-                w = _claude_model_weight(model)
-                units_cr = (0.1 * cr) * w / 1e6
-                units_new = (inp + 2.0 * cc + 5.0 * out) * w / 1e6
-                msgs[mid] = [
-                    mid,
-                    ts,
-                    model,
-                    round(units_new + units_cr, 6),
-                    round(units_cr, 6),
-                    inp,
-                    cc,
-                    cr,
-                    out,
-                    "o",
-                    cc_5m,
-                    cc_1h,
-                    effort,
-                    file_path.stem if is_subagent else parent_session,
-                ]
-
-    for mid, rec in msgs.items():
-        tools = msg_tools.get(mid)
-        if tools:
-            rec[9] = KIND_TO_CODE.get(classify_turn(tools), "o")
-
-    resolved_title = title or agent_name or slug or parent_session[:8]
-    return {
-        "provider": "claude",
-        "session_id": parent_session,
-        "is_subagent": is_subagent,
-        "project": project,
-        "title": resolved_title,
-        "pr_repos": sorted(pr_repos),
-        "pr_links": list(pr_links.values()),
-        "folder_counts": dict(folder_counts.most_common(20)),
-        "total_tool_calls": total_tool_calls,
-        "orch_tool_calls": orch_tool_calls,
-        "hits": sorted(hits),
-        "user_turns": user_turns,
-        "words": dict(word_counts),
-        "msgs": list(msgs.values()),
-    }
+            parser.feed(obj, has_rl=has_rl, has_usage=has_usage)
+    return parser.finish()
 
 
 def load_claude_data(
@@ -377,6 +446,9 @@ def load_claude_data(
     cache: dict[str, Any],
     now: float,
     lookback_days: int = 30,
+    *,
+    claude_files: list[tuple[Path, float]] | None = None,
+    pre_scanned_keys: set[str] | None = None,
 ) -> dict[str, Any]:
     """Scan Claude JSONL logs with caching and global message-id deduplication."""
     if not claude_projects_dir.exists():
@@ -384,20 +456,15 @@ def load_claude_data(
 
     scan_cutoff = now - max(lookback_days, 30) * 24 * HOUR
     cache_cutoff = now - KEEP_DAYS_IN_CACHE * 24 * HOUR
-    pattern = str(claude_projects_dir / "**" / "*.jsonl")
-    files = glob.glob(pattern, recursive=True)
+    if claude_files is None:
+        claude_files = list_claude_files(claude_projects_dir)
 
     live_keys: set[str] = set()
     files_scanned = 0
     files_cached = 0
     parsed_entries: list[dict[str, Any]] = []
 
-    for fstr in files:
-        fpath = Path(fstr)
-        try:
-            mtime = fpath.stat().st_mtime
-        except OSError:
-            continue
+    for fpath, mtime in claude_files:
         if mtime < scan_cutoff:
             continue
         cached, sig = get_cached_entry(cache, fpath)
@@ -405,7 +472,10 @@ def load_claude_data(
             continue
         live_keys.add(sig[0])
         if cached is not None and cached.get("provider") == "claude":
-            files_cached += 1
+            if pre_scanned_keys and sig[0] in pre_scanned_keys:
+                files_scanned += 1
+            else:
+                files_cached += 1
             parsed_entries.append(cached)
             continue
         try:
