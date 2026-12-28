@@ -258,14 +258,6 @@ def _estimate_active_seconds(timestamps: list[float]) -> float | None:
     return round(total, 1)
 
 
-def _derive_outcome(mark: dict[str, Any] | None, pr_count: int) -> str:
-    if isinstance(mark, dict) and mark.get("verdict") in ("useful", "not-useful"):
-        return str(mark["verdict"])
-    if pr_count > 0:
-        return "merged PR"
-    return "unknown"
-
-
 def _top_effort(efforts: list[str | None]) -> str | None:
     vals = [e for e in efforts if e]
     if not vals:
@@ -591,6 +583,29 @@ def analyze_now(
     }
 
 
+def _breakdown_rows(
+    total: float,
+    by_project: collections.Counter[str],
+    by_thread: collections.Counter[tuple[str, str, str]],
+    by_model: collections.Counter[str],
+    by_kind: collections.Counter[str],
+    limit: int,
+) -> dict[str, Any]:
+    def _share(v: float) -> dict[str, float]:
+        return {"value": round(v, 2), "pct": round((100.0 * v / total) if total > 0 else 0.0, 1)}
+
+    return {
+        "total": round(total, 2),
+        "by_project": [{"key": k, **_share(v)} for k, v in by_project.most_common(limit)],
+        "by_thread": [
+            {"session_id": sid, "title": title, "project": proj, **_share(v)}
+            for (sid, title, proj), v in by_thread.most_common(limit)
+        ],
+        "by_model": [{"key": k, **_share(v)} for k, v in by_model.most_common(limit)],
+        "by_kind": [{"key": k, **_share(by_kind.get(k, 0.0))} for k in KINDS],
+    }
+
+
 def _breakdown_claude(msgs: list[dict[str, Any]]) -> dict[str, Any]:
     total = sum(m["units"] for m in msgs)
     by_project: collections.Counter[str] = collections.Counter()
@@ -611,42 +626,7 @@ def _breakdown_claude(msgs: list[dict[str, Any]]) -> dict[str, Any]:
         by_kind["chat history read again"] += u_cr
         by_kind[m.get("kind") or "other"] += u_new
 
-    def _rows(counter: collections.Counter[Any], limit: int = 12) -> list[dict[str, Any]]:
-        rows = []
-        for k, v in counter.most_common(limit):
-            pct = (100.0 * v / total) if total > 0 else 0.0
-            rows.append({"key": k, "value": round(v, 2), "pct": round(pct, 1)})
-        return rows
-
-    thread_rows = []
-    for (sid, title, proj), v in by_thread.most_common(12):
-        pct = (100.0 * v / total) if total > 0 else 0.0
-        thread_rows.append(
-            {
-                "session_id": sid,
-                "title": title,
-                "project": proj,
-                "value": round(v, 2),
-                "pct": round(pct, 1),
-            }
-        )
-
-    kind_rows = [
-        {
-            "key": k,
-            "value": round(by_kind.get(k, 0.0), 2),
-            "pct": round((100.0 * by_kind.get(k, 0.0) / total) if total > 0 else 0.0, 1),
-        }
-        for k in KINDS
-    ]
-
-    return {
-        "total": round(total, 2),
-        "by_project": _rows(by_project),
-        "by_thread": thread_rows,
-        "by_model": _rows(by_model),
-        "by_kind": kind_rows,
-    }
+    return _breakdown_rows(total, by_project, by_thread, by_model, by_kind, limit=12)
 
 
 def _breakdown_codex(records: list[dict[str, Any]]) -> dict[str, Any]:
@@ -673,35 +653,7 @@ def _breakdown_codex(records: list[dict[str, Any]]) -> dict[str, Any]:
         by_kind["chat history read again"] += w_cr
         by_kind[r.get("kind") or "other"] += w_new
 
-    def _rows(counter: collections.Counter[Any], limit: int = 10) -> list[dict[str, Any]]:
-        return [
-            {
-                "key": k,
-                "value": round(v, 2),
-                "pct": round((100.0 * v / total) if total > 0 else 0.0, 1),
-            }
-            for k, v in counter.most_common(limit)
-        ]
-
-    kind_rows = [
-        {
-            "key": k,
-            "value": round(by_kind.get(k, 0.0), 2),
-            "pct": round((100.0 * by_kind.get(k, 0.0) / total) if total > 0 else 0.0, 1),
-        }
-        for k in KINDS
-    ]
-
-    return {
-        "total": round(total, 2),
-        "by_project": _rows(by_project),
-        "by_thread": [
-            {"session_id": sid, "title": title, "project": proj, "value": round(v, 2), "pct": round((100.0 * v / total) if total > 0 else 0.0, 1)}
-            for (sid, title, proj), v in by_thread.most_common(10)
-        ],
-        "by_model": _rows(by_model),
-        "by_kind": kind_rows,
-    }
+    return _breakdown_rows(total, by_project, by_thread, by_model, by_kind, limit=10)
 
 
 def _breakdown_gemini(gemini_data: dict[str, Any]) -> dict[str, Any]:
@@ -730,6 +682,49 @@ def _breakdown_gemini(gemini_data: dict[str, Any]) -> dict[str, Any]:
     }
 
 
+def _job_times_and_prs(
+    first_ts: float,
+    last_ts: float,
+    active_s: float | None,
+    active_src: str | None,
+    now: float,
+    tied_prs: list[dict[str, Any]],
+    mark: dict[str, Any] | None,
+) -> dict[str, Any]:
+    """The fields every job record shares, whichever provider ran it."""
+    return {
+        "first_ts": first_ts,
+        "last_ts": last_ts,
+        "start_time": _iso_utc(first_ts),
+        "end_time": _iso_utc(last_ts),
+        "active_seconds": active_s,
+        "active_time_source": active_src,
+        "date": dt.datetime.fromtimestamp(last_ts).strftime("%Y-%m-%d"),
+        "finished": (now - last_ts) >= 30 * 60,
+        "tied_prs": tied_prs,
+        "pr_states": _pr_state_counts(tied_prs),
+        "pr_count": len(tied_prs),
+        "outcome": _derive_outcome_from_prs(mark, tied_prs),
+    }
+
+
+def _t3_project_names(t3_meta: dict[str, Any] | None) -> dict[str, str]:
+    """Lower-case T3 project and folder names, each mapped to the name to show."""
+    canonical: dict[str, str] = {}
+    for pname in (t3_meta or {}).get("project_names") or []:
+        if not is_scratch_project(pname):
+            canonical[pname.lower()] = pname
+    # A folder can have another name than its GitHub repository. Count both as the repository.
+    for proj in (t3_meta or {}).get("projects") or []:
+        root = str(proj.get("workspace_root") or "").rstrip("\\/")
+        repo_name = _repo_name(root)
+        if repo_name and not is_scratch_project(repo_name):
+            for name in (str(proj.get("title") or ""), re.split(r"[\\/]", root)[-1], repo_name):
+                if name and not is_scratch_project(name):
+                    canonical[name.lower()] = repo_name
+    return canonical
+
+
 def build_jobs(
     claude_data: dict[str, Any],
     codex_data: dict[str, Any],
@@ -746,25 +741,9 @@ def build_jobs(
     t3_by_native = (t3_meta or {}).get("by_native_id") or {}
 
     # Canonical project names from T3 Code + GitHub PR repos.
-    canonical: dict[str, str] = {}
-    for pname in (t3_meta or {}).get("project_names") or []:
-        if not is_scratch_project(pname):
-            canonical[pname.lower()] = pname
-    # A folder can have another name than its GitHub repository. Count both as the repository.
-    for proj in (t3_meta or {}).get("projects") or []:
-        root = str(proj.get("workspace_root") or "").rstrip("\\/")
-        repo_name = _repo_name(root)
-        if repo_name and not is_scratch_project(repo_name):
-            for name in (str(proj.get("title") or ""), re.split(r"[\\/]", root)[-1], repo_name):
-                if name and not is_scratch_project(name):
-                    canonical[name.lower()] = repo_name
-    for pr_info in gh_pr_states.values():
-        repo = str(pr_info.get("repo") or "")
-        if "/" in repo:
-            rn = repo.split("/")[-1]
-            if not is_scratch_project(rn):
-                canonical.setdefault(rn.lower(), rn)
-    for repo in claude_data.get("pr_repos") or []:
+    canonical = _t3_project_names(t3_meta)
+    gh_repos = [str(pr_info.get("repo") or "") for pr_info in gh_pr_states.values()]
+    for repo in [*gh_repos, *(claude_data.get("pr_repos") or [])]:
         if "/" in repo:
             rn = repo.split("/")[-1]
             if not is_scratch_project(rn):
@@ -847,7 +826,6 @@ def build_jobs(
         date_tag = dt.datetime.fromtimestamp(first_ts).strftime("%Y%m%d")
         job_id = f"claude-{sid[:8]}-{date_tag}"
         mark = marks.get(job_id)
-        pr_states = _pr_state_counts(tied_prs)
         jobs.append(
             {
                 "job_id": job_id,
@@ -871,18 +849,7 @@ def build_jobs(
                 "output_tokens": sum(int(m.get("output") or 0) for m in smsgs),
                 "top_kind": top_kind,
                 "has_subagents": bool(sess.get("has_subagents")) or child_count > 0,
-                "first_ts": first_ts,
-                "last_ts": last_ts,
-                "start_time": _iso_utc(first_ts),
-                "end_time": _iso_utc(last_ts),
-                "active_seconds": active_s,
-                "active_time_source": active_src,
-                "date": dt.datetime.fromtimestamp(last_ts).strftime("%Y-%m-%d"),
-                "finished": (now - last_ts) >= 30 * 60,
-                "tied_prs": tied_prs,
-                "pr_states": pr_states,
-                "pr_count": len(tied_prs),
-                "outcome": _derive_outcome_from_prs(mark, tied_prs),
+                **_job_times_and_prs(first_ts, last_ts, active_s, active_src, now, tied_prs, mark),
                 "words": sess.get("words") or {},
                 "mark": mark,
                 "unit_label": "est. units",
@@ -960,7 +927,6 @@ def build_jobs(
         codex_short = sid.replace("-", "")[-8:]
         job_id = f"codex-{codex_short}-{date_tag}"
         mark = marks.get(job_id)
-        pr_states = _pr_state_counts(tied_prs)
         jobs.append(
             {
                 "job_id": job_id,
@@ -984,18 +950,7 @@ def build_jobs(
                 "output_tokens": sum(int(r.get("output") or 0) for r in srecs),
                 "top_kind": top_kind,
                 "has_subagents": child_count > 0,
-                "first_ts": first_ts,
-                "last_ts": last_ts,
-                "start_time": _iso_utc(first_ts),
-                "end_time": _iso_utc(last_ts),
-                "active_seconds": active_s,
-                "active_time_source": active_src,
-                "date": dt.datetime.fromtimestamp(last_ts).strftime("%Y-%m-%d"),
-                "finished": (now - last_ts) >= 30 * 60,
-                "tied_prs": tied_prs,
-                "pr_states": pr_states,
-                "pr_count": len(tied_prs),
-                "outcome": _derive_outcome_from_prs(mark, tied_prs),
+                **_job_times_and_prs(first_ts, last_ts, active_s, active_src, now, tied_prs, mark),
                 "words": sess.get("words") or {},
                 "mark": mark,
                 "unit_label": "weighted M tok",
@@ -1053,7 +1008,6 @@ def build_jobs(
             mark = marks.get(job_id)
             tot_tok = inp + cr + cc + out_tok
             cr_share = round((100.0 * cr / tot_tok) if tot_tok > 0 else 0.0, 1)
-            pr_states = _pr_state_counts(tied_prs)
             ag_model = gs.get("model") or "unknown"
             if ag_model == "unknown" and t3_info and t3_info.get("model"):
                 ag_model = t3_info["model"]
@@ -1080,18 +1034,7 @@ def build_jobs(
                     "output_tokens": out_tok,
                     "top_kind": "other",
                     "has_subagents": child_count > 0,
-                    "first_ts": first_ts,
-                    "last_ts": last_ts,
-                    "start_time": _iso_utc(first_ts),
-                    "end_time": _iso_utc(last_ts),
-                    "active_seconds": active_s,
-                    "active_time_source": active_src,
-                    "date": dt.datetime.fromtimestamp(last_ts).strftime("%Y-%m-%d"),
-                    "finished": (now - last_ts) >= 30 * 60,
-                    "tied_prs": tied_prs,
-                    "pr_states": pr_states,
-                    "pr_count": len(tied_prs),
-                    "outcome": _derive_outcome_from_prs(mark, tied_prs),
+                    **_job_times_and_prs(first_ts, last_ts, active_s, active_src, now, tied_prs, mark),
                     "words": {},
                     "mark": mark,
                     "unit_label": "weighted M tok",
@@ -1242,7 +1185,7 @@ def analyze_words(
     word_ratios: dict[str, list[float]] = collections.defaultdict(list)
     word_indices: dict[str, set[int]] = collections.defaultdict(set)
     for idx, (j, ratio) in enumerate(comparable):
-        for w in j["words"].keys():
+        for w in j["words"]:
             if w in banned:
                 continue
             word_ratios[w].append(ratio)

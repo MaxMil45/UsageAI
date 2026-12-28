@@ -14,17 +14,13 @@ from pathlib import Path
 from usagenotes import repeats
 from usagenotes.__main__ import main
 from usagenotes.repeats import (
-    HONESTY_NOTE,
     combine_reads,
     display_path_for,
     load_claude_repeats,
     load_gemini_repeats,
     load_repeats,
     normalize_file_path,
-    summarize_claude_reads,
-    summarize_gemini_reads,
 )
-from usagenotes.report import render_html
 
 NOW = 1_800_000_000.0
 MODEL = "claude-demo-5"
@@ -208,6 +204,27 @@ class RepeatClassificationTests(unittest.TestCase):
         self.assertEqual(g_got["unique_files"], 2)
         self.assertEqual(g_got["same_text_reads"], 0)
         self.assertEqual(g_got["top_files"], [])
+
+    def test_gemini_relative_paths_only_match_within_a_project(self):
+        text = "Showing lines 1-2 of 2\n" + "Standard template text." * 20
+        for i, cid in enumerate(("alpha-1", "beta-1", "alpha-2", "lost-1", "lost-2")):
+            self.write_gemini(
+                cid,
+                g_plan(NOW - 500 + i * 10, [{"name": "read_file", "args": {"Path": "README.md"}}]),
+                g_gen(text, NOW - 499 + i * 10),
+            )
+        titles = {"alpha-1": "AlphaApp: a", "alpha-2": "AlphaApp: b", "beta-1": "BetaApp: c"}
+        t3_meta = {
+            "available": True,
+            "project_names": ["AlphaApp", "BetaApp"],
+            "projects": [],
+            "by_native_id": {c: {"title": t, "project": None, "child_count": 0} for c, t in titles.items()},
+        }
+        got = load_gemini_repeats(self.gemini, self.t3, self.data, NOW, t3_meta=t3_meta)
+        self.assertEqual(got["total_reads"], 5)
+        self.assertEqual(got["unique_files"], 4)
+        self.assertEqual(got["buckets"]["first_time"]["reads"], 4)
+        self.assertEqual(got["buckets"]["earlier_chat"]["reads"], 1)
 
     def test_claude_chronological_four_buckets_and_subagent_and_projects(self):
         v1 = "A" * 400

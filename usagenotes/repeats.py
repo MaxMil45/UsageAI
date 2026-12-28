@@ -14,14 +14,14 @@ import collections
 import datetime as dt
 import hashlib
 import json
-import os
 import re
 import time
+from collections.abc import Callable, Iterable
 from pathlib import Path
 from typing import Any
 
 from .actions import _gemini_transcripts
-from .analyze import _project_from_title, _repo_name
+from .analyze import _find_t3_info, _project_from_title, _t3_project_names
 from .cache import get_cached_entry, load_cache, prune_cache, put_cached_entry, save_cache
 from .parsers import _claude_path_info, _parse_iso_ts
 from .privacy import (
@@ -33,7 +33,7 @@ from .privacy import (
 )
 from .t3_db import load_t3_metadata
 
-RULES_VERSION = 1  # bump when parsing/normalization rules change so cached logs re-parse
+RULES_VERSION = 2  # bump when parsing/normalization rules change so cached logs re-parse
 KEEP_DAYS = 95
 CHARS_PER_TOKEN = 4.0  # rough estimate from returned file text (~4 chars/token)
 TOP_FILES_LIMIT = 15
@@ -146,6 +146,10 @@ def normalize_file_path(raw_path: str | None, cwd: str | None = None) -> str | N
         return None
     joined, is_win = res
     return joined.lower() if is_win else joined
+
+
+def _is_absolute(norm_path: str) -> bool:
+    return norm_path.startswith("/") or bool(_WIN_DRIVE_RE.match(norm_path))
 
 
 def _path_hash(norm_path: str) -> str:
@@ -354,7 +358,7 @@ def summarize_claude_reads(file_path: Path, claude_projects_dir: Path) -> dict[s
     repo_candidates: collections.Counter[str] = collections.Counter()
     skipped = {"truncated": 0, "errors": 0, "binary": 0}
 
-    with open(file_path, "r", encoding="utf-8", errors="replace") as fh:
+    with open(file_path, encoding="utf-8", errors="replace") as fh:
         for line in fh:
             need_cwd = (not cwd_seen) and ('"cwd"' in line)
             has_read_call = '"tool_use"' in line and '"Read"' in line
@@ -421,6 +425,7 @@ def summarize_claude_reads(file_path: Path, claude_projects_dir: Path) -> dict[s
                         _content_hash(text),
                         display_path_for(fp, use_cwd),
                         len(text),
+                        _is_absolute(norm),
                     ])
 
     return {
@@ -444,7 +449,7 @@ def summarize_gemini_reads(file_path: Path) -> dict[str, Any]:
     repo_candidates: collections.Counter[str] = collections.Counter()
     skipped = {"truncated": 0, "errors": 0, "binary": 0}
 
-    with open(file_path, "r", encoding="utf-8", errors="replace") as fh:
+    with open(file_path, encoding="utf-8", errors="replace") as fh:
         for line in fh:
             line = line.strip()
             if not line:
@@ -503,6 +508,7 @@ def summarize_gemini_reads(file_path: Path) -> dict[str, Any]:
                     _content_hash(text),
                     display_path_for(fp, None),
                     len(text),
+                    _is_absolute(norm),
                 ])
 
     return {
@@ -521,17 +527,7 @@ def _build_canonical(
     t3_meta: dict[str, Any] | None,
     session_projects: dict[str, str] | None,
 ) -> dict[str, str]:
-    canonical: dict[str, str] = {}
-    for pname in (t3_meta or {}).get("project_names") or []:
-        if not is_scratch_project(pname):
-            canonical[pname.lower()] = pname
-    for proj in (t3_meta or {}).get("projects") or []:
-        root = str(proj.get("workspace_root") or "").rstrip("\\/")
-        repo_name = _repo_name(root)
-        if repo_name and not is_scratch_project(repo_name):
-            for name in (str(proj.get("title") or ""), re.split(r"[\\/]", root)[-1], repo_name):
-                if name and not is_scratch_project(name):
-                    canonical[name.lower()] = repo_name
+    canonical = _t3_project_names(t3_meta)
     for pname in (session_projects or {}).values():
         if pname and pname not in ("Unknown", "Orchestration") and not is_scratch_project(pname):
             canonical.setdefault(pname.lower(), pname)
@@ -559,18 +555,6 @@ def _match_canonical_folder(seg: str, canonical: dict[str, str]) -> str | None:
     return None
 
 
-def _find_t3_entry(t3_by_native: dict[str, dict[str, Any]], session_id: str) -> dict[str, Any] | None:
-    if not t3_by_native or not session_id:
-        return None
-    if session_id in t3_by_native:
-        return t3_by_native[session_id]
-    if len(session_id) >= 8:
-        matches = [v for k, v in t3_by_native.items() if k.startswith(session_id)]
-        if len(matches) == 1:
-            return matches[0]
-    return None
-
-
 def _resolve_chat_project(
     entry: dict[str, Any],
     session_projects: dict[str, str],
@@ -582,7 +566,7 @@ def _resolve_chat_project(
     if existing and existing != "Unknown":
         return existing
 
-    t3_info = _find_t3_entry(t3_by_native, sid)
+    t3_info = _find_t3_info(t3_by_native, sid)
     if t3_info:
         child_count = int(t3_info.get("child_count") or 0)
         if child_count < 2:
@@ -663,6 +647,11 @@ def combine_reads(
                 continue
             path_h = str(rec[1])
             content_h = str(rec[2])
+            if len(rec) > 5 and not rec[5]:
+                # The log does not say which folder "README.md" was in, so it can only
+                # be the same file within one project, or one chat if that is unknown.
+                place = chat_id if project in ("Unknown", "Orchestration") else project
+                path_h = _path_hash(f"{place}\n{path_h}")
             disp = _refine_display_path(str(rec[3]), project)
             events.append((ts, chat_id, seq, project, path_h, content_h, disp, chars))
 
@@ -827,6 +816,37 @@ def combine_reads(
     }
 
 
+def _cached_summaries(
+    cache_path: Path,
+    paths: Iterable[Path],
+    summarize: Callable[[Path], dict[str, Any]],
+    now: float,
+) -> list[dict[str, Any]]:
+    """Summarise each recent log, reusing the cached summary of files that have not changed."""
+    cache = load_cache(cache_path)
+    if cache.get("rules") != RULES_VERSION:
+        cache = {"files": {}, "rules": RULES_VERSION}
+    live: set[str] = set()
+    entries: list[dict[str, Any]] = []
+    for path in paths:
+        try:
+            if path.stat().st_mtime < now - KEEP_DAYS * 86400:
+                continue
+            data, sig = get_cached_entry(cache, path)
+            if sig is None:
+                continue
+            if data is None:
+                data = summarize(path)
+                put_cached_entry(cache, sig, data)
+        except OSError:
+            continue
+        live.add(sig[0])
+        entries.append(data)
+    prune_cache(cache, live)
+    save_cache(cache_path, cache)
+    return entries
+
+
 def load_claude_repeats(
     claude_dir: Path,
     data_dir: Path,
@@ -837,28 +857,10 @@ def load_claude_repeats(
     t3_meta: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     """Load repeated file-read stats from Claude logs, cached in `data/claude_repeats_cache.json`."""
-    cache_path = data_dir / "claude_repeats_cache.json"
-    cache = load_cache(cache_path)
-    if cache.get("rules") != RULES_VERSION:
-        cache = {"files": {}, "rules": RULES_VERSION}
-    live: set[str] = set()
-    entries: list[dict[str, Any]] = []
-    for path in sorted(claude_dir.rglob("*.jsonl")) if claude_dir.exists() else []:
-        try:
-            if path.stat().st_mtime < now - KEEP_DAYS * 86400:
-                continue
-            data, sig = get_cached_entry(cache, path)
-            if sig is None:
-                continue
-            if data is None:
-                data = summarize_claude_reads(path, claude_dir)
-                put_cached_entry(cache, sig, data)
-        except OSError:
-            continue
-        live.add(sig[0])
-        entries.append(data)
-    prune_cache(cache, live)
-    save_cache(cache_path, cache)
+    paths = sorted(claude_dir.rglob("*.jsonl")) if claude_dir.exists() else []
+    entries = _cached_summaries(
+        data_dir / "claude_repeats_cache.json", paths, lambda path: summarize_claude_reads(path, claude_dir), now
+    )
     return combine_reads(
         entries,
         provider="claude",
@@ -880,28 +882,8 @@ def load_gemini_repeats(
     t3_meta: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     """Load repeated file-read stats from Gemini/Antigravity transcripts, cached in `data/gemini_repeats_cache.json`."""
-    cache_path = data_dir / "gemini_repeats_cache.json"
-    cache = load_cache(cache_path)
-    if cache.get("rules") != RULES_VERSION:
-        cache = {"files": {}, "rules": RULES_VERSION}
-    live: set[str] = set()
-    entries: list[dict[str, Any]] = []
-    for path in _gemini_transcripts(gemini_dir, t3_dir):
-        try:
-            if path.stat().st_mtime < now - KEEP_DAYS * 86400:
-                continue
-            data, sig = get_cached_entry(cache, path)
-            if sig is None:
-                continue
-            if data is None:
-                data = summarize_gemini_reads(path)
-                put_cached_entry(cache, sig, data)
-        except OSError:
-            continue
-        live.add(sig[0])
-        entries.append(data)
-    prune_cache(cache, live)
-    save_cache(cache_path, cache)
+    paths = _gemini_transcripts(gemini_dir, t3_dir)
+    entries = _cached_summaries(data_dir / "gemini_repeats_cache.json", paths, summarize_gemini_reads, now)
     return combine_reads(
         entries,
         provider="gemini",

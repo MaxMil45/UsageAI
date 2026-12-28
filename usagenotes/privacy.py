@@ -149,10 +149,8 @@ def is_scratch_project(name: str | None) -> bool:
         return True
     if _SCRATCH_DATE_RE.match(s):
         return True
-    if s.startswith("20") and len(s) >= 20 and s[4] == "-" and s[7] == "-":
-        # Catch dated T3 scratch directories like 2026-12-25-some-prompt-abcd1234
-        return True
-    return False
+    # Catch dated T3 scratch directories like 2026-12-25-some-prompt-abcd1234
+    return s.startswith("20") and len(s) >= 20 and s[4] == "-" and s[7] == "-"
 
 
 def looks_like_secret(word: str) -> bool:
@@ -163,10 +161,7 @@ def looks_like_secret(word: str) -> bool:
         return True
     if _JWT_RE.search(word):
         return True
-    digits = sum(ch.isdigit() for ch in word)
-    if digits >= 4:
-        return True
-    return False
+    return sum(ch.isdigit() for ch in word) >= 4
 
 
 def strip_sensitive(text: str) -> str:
@@ -186,8 +181,7 @@ def strip_sensitive(text: str) -> str:
     out = _UUID_RE.sub(" ", out)
     out = _LONG_HEX_RE.sub(" ", out)
     out = _LONG_OPAQUE_RE.sub(" ", out)
-    out = _LONG_NUM_RE.sub(" ", out)
-    return out
+    return _LONG_NUM_RE.sub(" ", out)
 
 
 def is_injected_noise(text: str) -> bool:

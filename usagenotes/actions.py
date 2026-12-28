@@ -72,7 +72,7 @@ def action_of(name: str, inp: Any) -> str:
         return "Subagents (their reports)"
     if "browser" in low or "preview" in low or "chrome" in low:
         return "Browser work"
-    if low.startswith("mcp__") or low.startswith("mcp_") or low == "call_mcp_tool":
+    if low.startswith("mcp_") or low == "call_mcp_tool":
         return "Connected tools (MCP)"
     return "Other tools"
 
