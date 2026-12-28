@@ -190,12 +190,10 @@ def load_t3_metadata(t3_dir: Path) -> dict[str, Any]:
                         obj = {}
                 t_start = _parse_iso(obj.get("startedAt") or req_at)
                 t_end = _parse_iso(comp_at or obj.get("completedAt"))
-                if t_start is not None:
-                    if st["first_start"] is None or t_start < st["first_start"]:
-                        st["first_start"] = t_start
-                if t_end is not None:
-                    if st["last_end"] is None or t_end > st["last_end"]:
-                        st["last_end"] = t_end
+                if t_start is not None and (st["first_start"] is None or t_start < st["first_start"]):
+                    st["first_start"] = t_start
+                if t_end is not None and (st["last_end"] is None or t_end > st["last_end"]):
+                    st["last_end"] = t_end
                 if t_start is not None and t_end is not None and t_end >= t_start:
                     # Only count reasonable completed run durations.
                     if str(status).lower() in ("completed", "cancelled", "failed", "error") or comp_at:

@@ -7,17 +7,15 @@ import datetime as dt
 import glob
 import json
 import os
-import time
 from pathlib import Path
 from typing import Any
 
-from .cache import get_cached_entry, prune_cache, put_cached_entry
+from .cache import get_cached_entry, put_cached_entry
 from .classify import classify_turn
 from .privacy import (
     extract_dir_segments_from_path,
     extract_paths_from_text,
     extract_word_counts,
-    is_scratch_project,
     project_name_from_cwd,
     project_name_from_encoded_dir,
     sanitize_label,
@@ -197,7 +195,7 @@ def parse_claude_file(file_path: Path, claude_projects_dir: Path, cutoff_ts: flo
     msg_tools: dict[str, list[tuple[str, str]]] = {}
     seen_tool_ids: set[str] = set()
 
-    with open(file_path, "r", encoding="utf-8", errors="ignore") as fh:
+    with open(file_path, encoding="utf-8", errors="ignore") as fh:
         for line in fh:
             if not line:
                 continue
@@ -575,7 +573,7 @@ def parse_codex_file(file_path: Path, cutoff_ts: float) -> dict[str, Any]:
     except OSError:
         mtime = 0.0
 
-    with open(file_path, "r", encoding="utf-8", errors="ignore") as fh:
+    with open(file_path, encoding="utf-8", errors="ignore") as fh:
         for line in fh:
             if not line:
                 continue
@@ -890,10 +888,9 @@ def load_antigravity_data(t3_dir: Path, now: float, lookback_days: int = 30) -> 
                 cost_total = 0.0
                 got_cost = False
                 for bucket in summary.get("buckets") or []:
-                    if bucket.get("provider") == "antigravity":
-                        if bucket.get("costUsd") is not None:
-                            cost_total += float(bucket["costUsd"])
-                            got_cost = True
+                    if bucket.get("provider") == "antigravity" and bucket.get("costUsd") is not None:
+                        cost_total += float(bucket["costUsd"])
+                        got_cost = True
                 if got_cost:
                     out["summary_cost_usd"] = round(cost_total, 2)
                 out["available"] = True

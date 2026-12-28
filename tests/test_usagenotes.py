@@ -10,13 +10,12 @@ import unittest
 from pathlib import Path
 
 from usagenotes.__main__ import main as cli_main
-from usagenotes.analyze import analyze_models_effort, analyze_now, analyze_words, build_snapshot
+from usagenotes.analyze import analyze_now, analyze_words, build_snapshot
 from usagenotes.cache import load_cache
 from usagenotes.gh_prs import load_merged_prs
 from usagenotes.notes import update_notes
 from usagenotes.parsers import load_antigravity_data, load_claude_data, load_codex_data
 from usagenotes.privacy import extract_word_counts, is_scratch_project
-from usagenotes.report import render_html
 from usagenotes.t3_db import load_t3_metadata
 
 

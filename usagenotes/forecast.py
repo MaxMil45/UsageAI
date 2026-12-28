@@ -21,7 +21,6 @@ import json
 import math
 import re
 import statistics
-import time
 from pathlib import Path
 from typing import Any
 
@@ -269,10 +268,6 @@ def _fmt_pct(val: float | None) -> str:
     if val is None:
         return "no %"
     return f"{val:.1f}%" if val < 10 else f"{val:.0f}%"
-
-
-def _fmt_units(val: float) -> str:
-    return f"{val:.2f}" if val < 10 else f"{val:.1f}"
 
 
 def _fit_assessment(
