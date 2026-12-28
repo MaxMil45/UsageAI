@@ -38,6 +38,7 @@ python -m usagenotes reading claude --session-left 40 --session-resets-in 3h
 | Where did my allowance go: which projects, chats, models and kinds of work? | `python -m usagenotes --open` |
 | How many usual jobs still fit, and what would use less? | `python -m usagenotes plan` |
 | What will the next job probably cost? | `python -m usagenotes forecast` |
+| What should I stop saying in requests, and what should I say instead? | `python -m usagenotes coach --open` (web page) |
 | Is this message clear enough to send to an AI agent? | `python -m usagenotes check "Fix the empty input bug in src/app.py"` |
 | Which files were read again and again? | `python -m usagenotes repeats` |
 | Was a finished job worth it? | `python -m usagenotes mark <job_id> useful` |
@@ -48,7 +49,7 @@ There is also a [fair test of models against each other](docs/details.md#fair-mo
 
 - Your logs are only read, never changed. Sign-in files, tokens and `.env` files are never opened.
 - Reports and notes stay in the `data/` folder, which Git ignores.
-- Whole prompts are never saved. Emails, links, paths and secrets are removed before words are counted.
+- Whole prompts are never saved. Emails, links, paths and secrets are removed before words are counted. One exception you choose: the coach page (`coach --open`) quotes up to 100 characters of some of your requests, so a short request appears in full. Add `--no-examples` to leave quotes out.
 - The report uses the network for one thing: reading your own pull requests through the GitHub command-line tool, if you have it. `--no-gh` turns that off.
 
 [Exactly which files it reads](docs/details.md#what-it-reads)

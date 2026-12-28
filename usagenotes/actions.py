@@ -17,9 +17,11 @@ from typing import Any
 
 from .cache import get_cached_entry, load_cache, prune_cache, put_cached_entry, save_cache
 from .parsers import _claude_model_weight, _parse_iso_ts
+from .privacy import is_injected_noise
+from .reread import claude_cache_write_weighted_tokens
 
-RULES_VERSION = 1  # raise it when the rules below change, so cached files are read again
-GEMINI_RULES_VERSION = 1
+RULES_VERSION = 4  # raise it when the rules below change, so cached files are read again
+GEMINI_RULES_VERSION = 3
 KEEP_DAYS = 95
 PAUSE = 60 * 60  # the longest a chat stays cached
 DROP = 0.7  # a chat this much smaller than one step earlier was shortened
@@ -46,11 +48,12 @@ _SHELL_RULES = (
     ("Git and GitHub", r"\bg(?:it|h)\s"),
     (READING, r"\b(?:cat|sed\s+-n|head|tail|get-content|grep|rg|select-string|ls|find|get-childitem|wc)\b"),
 )
-_SHELL = [(name, re.compile(rule, re.IGNORECASE)) for name, rule in _SHELL_RULES]
+_SHELL = [(name, re.compile(rule, re.ASCII)) for name, rule in _SHELL_RULES]
 _LOOKUPS = {READING, "Git and GitHub"}
 _OPEN_ENDED = re.compile(
     r"\bnext\s+(?:step|task|thing)s?\b|\bwhat(?:'s|\s+is|\s+should)?\b.{0,20}\bnext\b|\bcontinue\b|\bcarry on\b"
-    r"|\bkeep going\b|\bimprove\b|\bmake it (?:better|the best)\b|\b(?:any|every)thing\b|\bwhatever\b",
+    r"|\bkeep going\b|\bimprove\b|\bmake it (?:better|the best)\b|\b(?:any|every)thing\b|\bwhatever\b"
+    r"|\bit needs\b|\b(?:all (?:the |of the )?|any (?:other )?|make )(?:improvements|fixes|enhancements)\b",
     re.IGNORECASE,
 )
 SHORT_REQUEST = 600  # characters
@@ -61,7 +64,22 @@ def action_of(name: str, inp: Any) -> str:
     low = name.lower()
     if low in ("bash", "powershell", "run_command"):
         command = str(inp.get("command") or inp.get("CommandLine") or "") if isinstance(inp, dict) else ""
-        return next((label for label, rule in _SHELL if rule.search(command)), "Other commands")
+        cmd_low = command.lower()
+        if "playwright" in cmd_low or "puppeteer" in cmd_low or "screenshot" in cmd_low:
+            return "Browser work"
+        if (
+            "pytest" in cmd_low
+            or "unittest" in cmd_low
+            or "vitest" in cmd_low
+            or "jest" in cmd_low
+            or "eslint" in cmd_low
+            or "mypy" in cmd_low
+        ):
+            return "Tests and checks"
+        for label, rule in _SHELL[1:]:
+            if rule.search(cmd_low):
+                return label
+        return "Other commands"
     if low in ("read", "read_file", "grep", "glob"):
         return READING
     if low in ("write", "write_file", "edit", "edit_file", "multiedit", "notebookedit"):
@@ -101,85 +119,110 @@ def _number(usage: dict[str, Any], key: str) -> int:
     return int(value) if isinstance(value, (int, float)) else 0
 
 
+class _ClaudeStepsReader:
+    """Streaming accumulator for Claude action steps."""
+
+    def __init__(self, is_subagent: bool = False) -> None:
+        self.is_subagent = is_subagent
+        self.steps: list[dict[str, Any]] = []
+        self.index: dict[str, int] = {}
+        self.tools: dict[str, str] = {}
+        self.seen: set[str] = set()
+        self.arrived: list[tuple[str, int, int]] = []  # (action, characters, images)
+        self.opening: str | None = None
+
+    @staticmethod
+    def wants_bytes(raw: bytes) -> bool:
+        return b'"message"' in raw
+
+    def feed(self, obj: dict[str, Any]) -> None:
+        msg = obj.get("message")
+        if not isinstance(msg, dict):
+            return
+        uid = obj.get("uuid")
+        if uid:
+            if uid in self.seen:
+                return
+            self.seen.add(uid)
+        content = msg.get("content")
+        blocks = [b for b in content if isinstance(b, dict)] if isinstance(content, list) else []
+        if obj.get("type") == "user":
+            if isinstance(content, str):
+                blocks = [{"type": "text", "text": content}]
+            for block in blocks:
+                if block.get("type") == "tool_result":
+                    chars, images = _result_size(block.get("content"))
+                    self.arrived.append((self.tools.get(str(block.get("tool_use_id")), "Other tools"), chars, images))
+                elif block.get("type") == "image":
+                    self.arrived.append((IMAGES, 0, 1))
+                else:
+                    text = str(block.get("text") or "")
+                    self.arrived.append((MESSAGES, len(text), 0))
+                    if self.opening is None and text.strip() and not obj.get("isMeta") and not is_injected_noise(text):
+                        self.opening = opening_of(text)
+            return
+        usage, mid = msg.get("usage"), msg.get("id")
+        if obj.get("type") != "assistant" or not isinstance(usage, dict) or not mid:
+            return
+        if mid not in self.index:
+            ts = _parse_iso_ts(obj.get("timestamp"))
+            new, written, again = (
+                _number(usage, k)
+                for k in ("input_tokens", "cache_creation_input_tokens", "cache_read_input_tokens")
+            )
+            if ts is None or new + written + again <= 0:
+                return
+            cc_detail = usage.get("cache_creation")
+            c5 = _number(cc_detail, "ephemeral_5m_input_tokens") if isinstance(cc_detail, dict) else 0
+            c1h = _number(cc_detail, "ephemeral_1h_input_tokens") if isinstance(cc_detail, dict) else 0
+            write_cost = claude_cache_write_weighted_tokens(written, c5, c1h)
+            write_mult = (write_cost / written) if written > 0 else 2.0
+            self.index[mid] = len(self.steps)
+            self.steps.append({
+                "ts": ts,
+                "size": new + written + again,
+                "sent_new": new + written,
+                "input_cost": new + write_cost + 0.1 * again,
+                "new_mult": write_mult,
+                "again_cost": 0.1 * again,
+                "out": 0,
+                "weight": _claude_model_weight(str(msg.get("model"))),
+                "arrived": self.arrived,
+                "calls": [],
+                "reply_chars": 0,
+                "command_chars": 0,
+            })
+            self.arrived = []
+        step = self.steps[self.index[mid]]
+        step["out"] = max(step["out"], _number(usage, "output_tokens"))
+        for block in blocks:
+            if block.get("type") == "text":
+                step["reply_chars"] += len(str(block.get("text") or ""))
+            elif block.get("type") == "tool_use":
+                inp = block.get("input")
+                label = action_of(str(block.get("name") or ""), inp)
+                self.tools[str(block.get("id"))] = label
+                step["calls"].append(label)
+                step["command_chars"] += len(json.dumps(inp, ensure_ascii=False))
+
+    def finish(self) -> dict[str, Any]:
+        return summarize_steps(self.steps, self.opening, self.is_subagent)
+
+
 def _read_steps(path: Path) -> tuple[list[dict[str, Any]], str | None]:
     """One entry per model call, with the text that arrived before it (as character counts)."""
-    steps: list[dict[str, Any]] = []
-    index: dict[str, int] = {}
-    tools: dict[str, str] = {}
-    seen: set[str] = set()
-    arrived: list[tuple[str, int, int]] = []  # (action, characters, images)
-    opening: str | None = None
-    with open(path, encoding="utf-8", errors="replace") as fh:
-        for line in fh:
-            if '"message"' not in line:
+    reader = _ClaudeStepsReader()
+    with open(path, "rb") as fh:
+        for raw in fh:
+            if not reader.wants_bytes(raw):
                 continue
             try:
-                obj = json.loads(line)
+                obj = json.loads(raw.decode("utf-8", errors="replace"))
             except ValueError:
                 continue
-            msg = obj.get("message") if isinstance(obj, dict) else None
-            if not isinstance(msg, dict):
-                continue
-            uid = obj.get("uuid")
-            if uid:
-                if uid in seen:
-                    continue
-                seen.add(uid)
-            content = msg.get("content")
-            blocks = [b for b in content if isinstance(b, dict)] if isinstance(content, list) else []
-            if obj.get("type") == "user":
-                if isinstance(content, str):
-                    blocks = [{"type": "text", "text": content}]
-                for block in blocks:
-                    if block.get("type") == "tool_result":
-                        chars, images = _result_size(block.get("content"))
-                        arrived.append((tools.get(str(block.get("tool_use_id")), "Other tools"), chars, images))
-                    elif block.get("type") == "image":
-                        arrived.append((IMAGES, 0, 1))
-                    else:
-                        text = str(block.get("text") or "")
-                        arrived.append((MESSAGES, len(text), 0))
-                        if opening is None and text.strip() and not obj.get("isMeta"):
-                            opening = opening_of(text)
-                continue
-            usage, mid = msg.get("usage"), msg.get("id")
-            if obj.get("type") != "assistant" or not isinstance(usage, dict) or not mid:
-                continue
-            if mid not in index:
-                ts = _parse_iso_ts(obj.get("timestamp"))
-                new, written, again = (
-                    _number(usage, k)
-                    for k in ("input_tokens", "cache_creation_input_tokens", "cache_read_input_tokens")
-                )
-                if ts is None or new + written + again <= 0:
-                    continue
-                index[mid] = len(steps)
-                steps.append({
-                    "ts": ts,
-                    "size": new + written + again,
-                    "sent_new": new + written,
-                    "input_cost": new + 2.0 * written + 0.1 * again,
-                    "again_cost": 0.1 * again,
-                    "out": 0,
-                    "weight": _claude_model_weight(str(msg.get("model"))),
-                    "arrived": arrived,
-                    "calls": [],
-                    "reply_chars": 0,
-                    "command_chars": 0,
-                })
-                arrived = []
-            step = steps[index[mid]]
-            step["out"] = max(step["out"], _number(usage, "output_tokens"))
-            for block in blocks:
-                if block.get("type") == "text":
-                    step["reply_chars"] += len(str(block.get("text") or ""))
-                elif block.get("type") == "tool_use":
-                    inp = block.get("input")
-                    label = action_of(str(block.get("name") or ""), inp)
-                    tools[str(block.get("id"))] = label
-                    step["calls"].append(label)
-                    step["command_chars"] += len(json.dumps(inp, ensure_ascii=False))
-    return steps, opening
+            if isinstance(obj, dict):
+                reader.feed(obj)
+    return reader.steps, reader.opening
 
 
 def _chars_per_token(steps: list[dict[str, Any]]) -> float:
@@ -234,7 +277,7 @@ def _read_gemini_steps(path: Path) -> tuple[list[dict[str, Any]], str | None]:
             if kind == "USER_INPUT":
                 text = str(obj.get("content") or "")
                 arrived.append((MESSAGES, len(text), _count_images(obj.get("media"))))
-                if opening is None and text.strip():
+                if opening is None and text.strip() and not is_injected_noise(text):
                     opening = opening_of(text)
             elif kind == "SYSTEM_MESSAGE":
                 arrived.append((NOTICES, len(str(obj.get("content") or "")), 0))
@@ -292,7 +335,8 @@ def summarize_steps(
     for i, step in enumerate(steps):
         added[i] = float(step["size"] if fresh[i] else max(0, step["size"] - steps[i - 1]["size"]))
         old = step["size"] - added[i]
-        new_cost[i] = min(step["input_cost"], new_mult * added[i]) if old > 0 else step["input_cost"]
+        step_mult = float(step.get("new_mult", new_mult))
+        new_cost[i] = min(step["input_cost"], step_mult * added[i]) if old > 0 else step["input_cost"]
         again_price[i] = (step["input_cost"] - new_cost[i]) / old if old > 0 else 0.0
     later = [0.0] * (n + 1)  # what one token present at step i costs from step i on
     for i in range(n - 1, -1, -1):
@@ -343,8 +387,9 @@ def summarize_steps(
                 d["lookup_cost"] += step["again_cost"] * weight
             again = step["sent_new"] - added[i]
             if again > step["size"] / 2 and step["ts"] - before["ts"] < PAUSE:
+                step_mult = float(step.get("new_mult", new_mult))
                 d["lost"] += 1
-                d["lost_cost"] += (new_mult - 0.1) * again * weight
+                d["lost_cost"] += (step_mult - 0.1) * again * weight
         guess = sum(t for _, t in items)
         carried = later[i + 1] if i + 1 < n and not fresh[i + 1] else 0.0
         for label, tokens in items:
@@ -407,7 +452,15 @@ def _gemini_transcripts(gemini_dir: Path, t3_dir: Path) -> list[Path]:
     return [entry[2] for _, entry in sorted(best.items())]
 
 
-def load_gemini_actions(gemini_dir: Path, t3_dir: Path, data_dir: Path, now: float, lookback_days: int = 30) -> dict[str, Any]:
+def load_gemini_actions(
+    gemini_dir: Path,
+    t3_dir: Path,
+    data_dir: Path,
+    now: float,
+    lookback_days: int = 30,
+    *,
+    transcripts: list[Path] | None = None,
+) -> dict[str, Any]:
     """Summaries of recent Gemini/Antigravity transcripts, cached in `data/gemini_actions_cache.json`."""
     cache_path = data_dir / "gemini_actions_cache.json"
     cache = load_cache(cache_path)
@@ -415,7 +468,8 @@ def load_gemini_actions(gemini_dir: Path, t3_dir: Path, data_dir: Path, now: flo
         cache = {"files": {}, "rules": GEMINI_RULES_VERSION}
     live: set[str] = set()
     files = []
-    for path in _gemini_transcripts(gemini_dir, t3_dir):
+    paths = transcripts if transcripts is not None else _gemini_transcripts(gemini_dir, t3_dir)
+    for path in paths:
         try:
             if path.stat().st_mtime < now - KEEP_DAYS * 86400:
                 continue
@@ -434,7 +488,14 @@ def load_gemini_actions(gemini_dir: Path, t3_dir: Path, data_dir: Path, now: flo
     return combine(files, now, lookback_days)
 
 
-def load_actions(claude_dir: Path, data_dir: Path, now: float, lookback_days: int = 30) -> dict[str, Any]:
+def load_actions(
+    claude_dir: Path,
+    data_dir: Path,
+    now: float,
+    lookback_days: int = 30,
+    *,
+    claude_files: list[tuple[Path, float]] | None = None,
+) -> dict[str, Any]:
     """Summaries of every recent Claude log. Unchanged files come from `data/actions_cache.json`."""
     cache_path = data_dir / "actions_cache.json"
     cache = load_cache(cache_path)
@@ -442,9 +503,13 @@ def load_actions(claude_dir: Path, data_dir: Path, now: float, lookback_days: in
         cache = {"files": {}, "rules": RULES_VERSION}
     live: set[str] = set()
     files = []
-    for path in sorted(claude_dir.rglob("*.jsonl")) if claude_dir.exists() else []:
+    if claude_files is None:
+        from .parsers import list_claude_files
+        claude_files = list_claude_files(claude_dir)
+    cutoff = now - KEEP_DAYS * 86400
+    for path, mtime in claude_files:
         try:
-            if path.stat().st_mtime < now - KEEP_DAYS * 86400:
+            if mtime < cutoff:
                 continue
             data, sig = get_cached_entry(cache, path)
             if sig is None:

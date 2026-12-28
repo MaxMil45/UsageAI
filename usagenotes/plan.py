@@ -421,10 +421,13 @@ def build_plan(
                 if u is not None:
                     prov_job_shares.setdefault((job_key, str(j.get("model"))), []).append((u * scale) / med_ratio)
         room, limit = max(0.0, eff_stop - used), "session"
+        week_read_left = week_left
+        week_since_pct = None
         session_of_week = None
         if per_week:
             if week_left is not None:
-                week_left = max(0.0, week_left - _used(steps, state["week_at"], now) / per_week)
+                week_since_pct = _used(steps, state["week_at"], now) / per_week
+                week_left = max(0.0, week_left - week_since_pct)
             if med_ratio:
                 session_of_week = 100.0 * med_ratio / per_week
         if week_left is not None:
@@ -448,11 +451,12 @@ def build_plan(
                 vals = prov_job_shares.get((job_key, str(j.get("model"))), [])
                 if len(vals) < MIN_JOBS:
                     continue
+                p10_pct = _quantile(vals, 0.1)
                 med_pct = _quantile(vals, 0.5)
                 u_done = job_weighted_units(j) or 0.0
                 done_pct = (u_done * scale) / med_ratio
-                rem = max(0.0, med_pct - done_pct)
-                busy_high += rem
+                busy_low += max(0.0, p10_pct - done_pct)
+                busy_high += max(0.0, med_pct - done_pct)
             busy = (busy_low, busy_high)
         else:
             running = [_left(r, medians) for r in costs["rows"] if r["provider"] == job_key and not r["finished"]]
@@ -490,6 +494,9 @@ def build_plan(
             "resets_at": resets,
             "read_minutes": int(state["age_seconds"] // 60),
             "week_left": None if week_left is None else round(week_left, 1),
+            "week_read_left": None if week_read_left is None else round(week_read_left, 1),
+            "week_since_pct": None if week_since_pct is None else round(week_since_pct, 1),
+            "week_read_minutes": None if state.get("week_at") is None else int(max(0.0, now - state["week_at"]) // 60),
             "week_resets_at": week_reset,
             "week_pace": pace,
             "sessions_left": round(week_left / session_of_week, 1) if session_of_week and week_left is not None else None,
@@ -555,7 +562,15 @@ def plan_lines(snapshot: dict[str, Any], stop_at: float = STOP_AT) -> list[str]:
         reset = f" (resets {_clock(p['resets_at'])})" if p["resets_at"] else ""
         line = f"{p['label']}: {p['used_pct']:.0f}% of this session used{reset}"
         if p["week_left"] is not None:
-            line += f"; week {p['week_left']:.0f}% left"
+            since_w = p.get("week_since_pct")
+            read_w = p.get("week_read_left")
+            if since_w is not None and since_w >= 0.5 and read_w is not None:
+                line += (
+                    f"; week ~{p['week_left']:.0f}% left "
+                    f"({100 - read_w:.0f}% used at reading, ~{since_w:.0f} pts est. used since)"
+                )
+            else:
+                line += f"; week {p['week_left']:.0f}% left"
             if p["week_resets_at"]:
                 line += f" (resets {_clock(p['week_resets_at'])})"
         out.append(f"{line}; read {p['read_minutes']}m ago")

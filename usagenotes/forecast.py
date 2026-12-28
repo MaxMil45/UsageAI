@@ -15,6 +15,7 @@ into earlier selection and later holdout):
 from __future__ import annotations
 
 import argparse
+import bisect
 import collections
 import datetime as dt
 import json
@@ -58,9 +59,9 @@ PROVIDER_LABELS = {
     "antigravity": "Gemini/Antigravity",
 }
 UNIT_LABELS = {
-    "claude": "est. units (Claude model-weighted M tok)",
-    "codex": "weighted M tok (Codex weights)",
-    "antigravity": "weighted M tok (Gemini weights)",
+    "claude": "est. units (Claude model-weighted million tokens)",
+    "codex": "price-weighted million tokens (Codex weights)",
+    "antigravity": "price-weighted million tokens (Gemini weights)",
 }
 # readings.py stores Claude units in M-weighted units, but Codex and Gemini in unscaled weighted tokens.
 READING_SCALE = {
@@ -73,13 +74,17 @@ _EFFORT_WORDS = ("xhigh", "minimal", "medium", "high", "low", "max")
 _EFFORT_RE = re.compile(r"\b(" + "|".join(_EFFORT_WORDS) + r")\b", re.I)
 
 
-def quantile(vals: list[float], p: float) -> float:
-    """Linear-interpolated quantile for a non-empty list of finite numbers."""
-    s = sorted(vals)
+def _quantile_sorted(s: list[float], p: float) -> float:
+    """Linear-interpolated quantile for a non-empty already-sorted list."""
     idx = (len(s) - 1) * p
     lo = int(idx)
     hi = min(lo + 1, len(s) - 1)
     return s[lo] + (s[hi] - s[lo]) * (idx - lo)
+
+
+def quantile(vals: list[float], p: float) -> float:
+    """Linear-interpolated quantile for a non-empty list of finite numbers."""
+    return _quantile_sorted(sorted(vals), p)
 
 
 def _parse_ts(raw: Any) -> float | None:
@@ -758,14 +763,24 @@ def replay_track_record(jobs: list[dict[str, Any]], *, now: float | None = None)
     replayed: list[dict[str, Any]] = []
     actual_by_id: dict[str, float] = {}
     for prov, items in by_prov.items():
+        by_end = sorted(items, key=lambda x: x["en"])
+        end_idx = 0
+        end_len = len(by_end)
+        prov_vals: list[float] = []
+        model_vals_map: dict[str, list[float]] = collections.defaultdict(list)
         for item in items:
-            past = [p for p in items if p["en"] < item["st"]]
-            if len(past) < MIN_GROUP:
+            st = item["st"]
+            while end_idx < end_len and by_end[end_idx]["en"] < st:
+                past_item = by_end[end_idx]
+                u_val = past_item["u"]
+                bisect.insort(prov_vals, u_val)
+                bisect.insort(model_vals_map[str(past_item["job"].get("model") or "")], u_val)
+                end_idx += 1
+            if len(prov_vals) < MIN_GROUP:
                 continue
-            prov_vals = [p["u"] for p in past]
             model = str(item["job"].get("model") or "")
-            model_vals = [p["u"] for p in past if str(p["job"].get("model") or "") == model]
-            chosen = model_vals if len(model_vals) >= MIN_GROUP else prov_vals
+            m_vals = model_vals_map.get(model)
+            chosen = m_vals if m_vals is not None and len(m_vals) >= MIN_GROUP else prov_vals
             jid = str(item["job"].get("job_id") or "")
             if not jid:
                 continue
@@ -773,12 +788,12 @@ def replay_track_record(jobs: list[dict[str, Any]], *, now: float | None = None)
             replayed.append({
                 "job_id": jid,
                 "provider": prov,
-                "pred_units": quantile(chosen, 0.5),
-                "low_units": quantile(chosen, 0.1),
-                "high_units": quantile(chosen, 0.9),
-                "baseline_units": quantile(prov_vals, 0.5),
-                "baseline_low_units": quantile(prov_vals, 0.1),
-                "baseline_high_units": quantile(prov_vals, 0.9),
+                "pred_units": _quantile_sorted(chosen, 0.5),
+                "low_units": _quantile_sorted(chosen, 0.1),
+                "high_units": _quantile_sorted(chosen, 0.9),
+                "baseline_units": _quantile_sorted(prov_vals, 0.5),
+                "baseline_low_units": _quantile_sorted(prov_vals, 0.1),
+                "baseline_high_units": _quantile_sorted(prov_vals, 0.9),
             })
     scored = score_records(replayed, actual_by_id)
     scored["by_provider"] = {

@@ -341,103 +341,119 @@ def _record_path_folders(
         repo_candidates[cand] += 1
 
 
+class _ClaudeReadsReader:
+    """Streaming accumulator for privacy-safe file-read events in one Claude JSONL log."""
+
+    def __init__(self, file_path: Path, claude_projects_dir: Path) -> None:
+        parent_session, is_subagent, enc_proj = _claude_path_info(file_path, claude_projects_dir)
+        self.parent_session = parent_session
+        self.chat_id = file_path.stem if is_subagent else parent_session
+        self.cwd: str | None = None
+        self.cwd_seen = False
+        self.home_user = _home_username()
+        cwd_project = project_name_from_encoded_dir(enc_proj) if enc_proj else "unknown"
+        if self.home_user and cwd_project.lower() == self.home_user:
+            cwd_project = "unknown"
+        self.cwd_project = cwd_project
+        self.pending: dict[str, tuple[str, float | None, str | None]] = {}
+        self.seen_results: set[str] = set()
+        self.reads: list[list[Any]] = []
+        self.folder_counts: collections.Counter[str] = collections.Counter()
+        self.repo_candidates: collections.Counter[str] = collections.Counter()
+        self.skipped = {"truncated": 0, "errors": 0, "binary": 0}
+
+    def wants_bytes(self, raw: bytes) -> bool:
+        return (
+            ((not self.cwd_seen) and b'"cwd"' in raw)
+            or (b'"tool_use"' in raw and b'"Read"' in raw)
+            or (bool(self.pending) and b'"tool_result"' in raw)
+        )
+
+    def feed(self, obj: dict[str, Any]) -> None:
+        if obj.get("cwd") and isinstance(obj.get("cwd"), str):
+            self.cwd = obj["cwd"]
+            self.cwd_seen = True
+            proj = project_name_from_cwd(self.cwd)
+            if proj != "unknown" and (not self.home_user or proj.lower() != self.home_user):
+                self.cwd_project = proj
+        msg = obj.get("message")
+        if not isinstance(msg, dict):
+            return
+        content = msg.get("content")
+        if not isinstance(content, list):
+            return
+        ts = _parse_iso_ts(obj.get("timestamp"))
+        for block in content:
+            if not isinstance(block, dict):
+                continue
+            btype = block.get("type")
+            if btype == "tool_use" and block.get("name") == "Read":
+                inp = block.get("input")
+                tid = block.get("id")
+                if isinstance(inp, dict) and tid:
+                    fp = inp.get("file_path")
+                    if isinstance(fp, str) and fp.strip():
+                        self.pending[str(tid)] = (fp, ts, self.cwd)
+            elif btype == "tool_result":
+                tid = str(block.get("tool_use_id") or "")
+                if not tid or tid not in self.pending or tid in self.seen_results:
+                    continue
+                self.seen_results.add(tid)
+                fp, call_ts, call_cwd = self.pending.pop(tid)
+                if block.get("is_error"):
+                    self.skipped["errors"] += 1
+                    continue
+                text, skip_reason = _extract_claude_read_text(block.get("content"))
+                if text is None:
+                    if skip_reason == "binary":
+                        self.skipped["binary"] += 1
+                    elif skip_reason == "error":
+                        self.skipped["errors"] += 1
+                    continue
+                event_ts = ts if ts is not None else call_ts
+                if event_ts is None:
+                    continue
+                use_cwd = call_cwd or self.cwd
+                norm = normalize_file_path(fp, use_cwd)
+                if not norm:
+                    continue
+                _record_path_folders(fp, use_cwd, self.folder_counts, self.repo_candidates)
+                self.reads.append([
+                    event_ts,
+                    _path_hash(norm),
+                    _content_hash(text),
+                    display_path_for(fp, use_cwd),
+                    len(text),
+                    _is_absolute(norm),
+                ])
+
+    def finish(self) -> dict[str, Any]:
+        return {
+            "provider": "claude",
+            "chat_id": self.chat_id,
+            "session_id": self.parent_session,
+            "cwd_project": self.cwd_project if self.cwd_project != "unknown" else None,
+            "folder_counts": dict(self.folder_counts.most_common(20)),
+            "repo_candidates": dict(self.repo_candidates.most_common(10)),
+            "reads": self.reads,
+            "skipped": self.skipped,
+        }
+
+
 def summarize_claude_reads(file_path: Path, claude_projects_dir: Path) -> dict[str, Any]:
     """Extract privacy-safe file-read events from one Claude JSONL log file."""
-    parent_session, is_subagent, enc_proj = _claude_path_info(file_path, claude_projects_dir)
-    chat_id = file_path.stem if is_subagent else parent_session
-    cwd: str | None = None
-    cwd_seen = False
-    home_user = _home_username()
-    cwd_project = project_name_from_encoded_dir(enc_proj) if enc_proj else "unknown"
-    if home_user and cwd_project.lower() == home_user:
-        cwd_project = "unknown"
-    pending: dict[str, tuple[str, float | None, str | None]] = {}
-    seen_results: set[str] = set()
-    reads: list[list[Any]] = []
-    folder_counts: collections.Counter[str] = collections.Counter()
-    repo_candidates: collections.Counter[str] = collections.Counter()
-    skipped = {"truncated": 0, "errors": 0, "binary": 0}
-
-    with open(file_path, encoding="utf-8", errors="replace") as fh:
-        for line in fh:
-            need_cwd = (not cwd_seen) and ('"cwd"' in line)
-            has_read_call = '"tool_use"' in line and '"Read"' in line
-            has_result = bool(pending) and ('"tool_result"' in line)
-            if not (need_cwd or has_read_call or has_result):
+    reader = _ClaudeReadsReader(file_path, claude_projects_dir)
+    with open(file_path, "rb") as fh:
+        for raw in fh:
+            if not reader.wants_bytes(raw):
                 continue
             try:
-                obj = json.loads(line)
+                obj = json.loads(raw.decode("utf-8", errors="replace"))
             except ValueError:
                 continue
-            if not isinstance(obj, dict):
-                continue
-            if obj.get("cwd") and isinstance(obj.get("cwd"), str):
-                cwd = obj["cwd"]
-                cwd_seen = True
-                proj = project_name_from_cwd(cwd)
-                if proj != "unknown" and (not home_user or proj.lower() != home_user):
-                    cwd_project = proj
-            msg = obj.get("message")
-            if not isinstance(msg, dict):
-                continue
-            content = msg.get("content")
-            if not isinstance(content, list):
-                continue
-            ts = _parse_iso_ts(obj.get("timestamp"))
-            for block in content:
-                if not isinstance(block, dict):
-                    continue
-                btype = block.get("type")
-                if btype == "tool_use" and block.get("name") == "Read":
-                    inp = block.get("input")
-                    tid = block.get("id")
-                    if isinstance(inp, dict) and tid:
-                        fp = inp.get("file_path")
-                        if isinstance(fp, str) and fp.strip():
-                            pending[str(tid)] = (fp, ts, cwd)
-                elif btype == "tool_result":
-                    tid = str(block.get("tool_use_id") or "")
-                    if not tid or tid not in pending or tid in seen_results:
-                        continue
-                    seen_results.add(tid)
-                    fp, call_ts, call_cwd = pending.pop(tid)
-                    if block.get("is_error"):
-                        skipped["errors"] += 1
-                        continue
-                    text, skip_reason = _extract_claude_read_text(block.get("content"))
-                    if text is None:
-                        if skip_reason == "binary":
-                            skipped["binary"] += 1
-                        elif skip_reason == "error":
-                            skipped["errors"] += 1
-                        continue
-                    event_ts = ts if ts is not None else call_ts
-                    if event_ts is None:
-                        continue
-                    use_cwd = call_cwd or cwd
-                    norm = normalize_file_path(fp, use_cwd)
-                    if not norm:
-                        continue
-                    _record_path_folders(fp, use_cwd, folder_counts, repo_candidates)
-                    reads.append([
-                        event_ts,
-                        _path_hash(norm),
-                        _content_hash(text),
-                        display_path_for(fp, use_cwd),
-                        len(text),
-                        _is_absolute(norm),
-                    ])
-
-    return {
-        "provider": "claude",
-        "chat_id": chat_id,
-        "session_id": parent_session,
-        "cwd_project": cwd_project if cwd_project != "unknown" else None,
-        "folder_counts": dict(folder_counts.most_common(20)),
-        "repo_candidates": dict(repo_candidates.most_common(10)),
-        "reads": reads,
-        "skipped": skipped,
-    }
+            if isinstance(obj, dict):
+                reader.feed(obj)
+    return reader.finish()
 
 
 def summarize_gemini_reads(file_path: Path) -> dict[str, Any]:
@@ -818,7 +834,7 @@ def combine_reads(
 
 def _cached_summaries(
     cache_path: Path,
-    paths: Iterable[Path],
+    items: Iterable[Path | tuple[Path, float]],
     summarize: Callable[[Path], dict[str, Any]],
     now: float,
 ) -> list[dict[str, Any]]:
@@ -828,9 +844,14 @@ def _cached_summaries(
         cache = {"files": {}, "rules": RULES_VERSION}
     live: set[str] = set()
     entries: list[dict[str, Any]] = []
-    for path in paths:
+    cutoff = now - KEEP_DAYS * 86400
+    for item in items:
         try:
-            if path.stat().st_mtime < now - KEEP_DAYS * 86400:
+            if isinstance(item, tuple):
+                path, mtime = item
+            else:
+                path, mtime = item, item.stat().st_mtime
+            if mtime < cutoff:
                 continue
             data, sig = get_cached_entry(cache, path)
             if sig is None:
@@ -855,11 +876,17 @@ def load_claude_repeats(
     *,
     session_projects: dict[str, str] | None = None,
     t3_meta: dict[str, Any] | None = None,
+    claude_files: list[tuple[Path, float]] | None = None,
 ) -> dict[str, Any]:
     """Load repeated file-read stats from Claude logs, cached in `data/claude_repeats_cache.json`."""
-    paths = sorted(claude_dir.rglob("*.jsonl")) if claude_dir.exists() else []
+    if claude_files is None:
+        from .parsers import list_claude_files
+        claude_files = list_claude_files(claude_dir)
     entries = _cached_summaries(
-        data_dir / "claude_repeats_cache.json", paths, lambda path: summarize_claude_reads(path, claude_dir), now
+        data_dir / "claude_repeats_cache.json",
+        claude_files,
+        lambda path: summarize_claude_reads(path, claude_dir),
+        now,
     )
     return combine_reads(
         entries,
@@ -880,9 +907,10 @@ def load_gemini_repeats(
     *,
     session_projects: dict[str, str] | None = None,
     t3_meta: dict[str, Any] | None = None,
+    transcripts: list[Path] | None = None,
 ) -> dict[str, Any]:
     """Load repeated file-read stats from Gemini/Antigravity transcripts, cached in `data/gemini_repeats_cache.json`."""
-    paths = _gemini_transcripts(gemini_dir, t3_dir)
+    paths = transcripts if transcripts is not None else _gemini_transcripts(gemini_dir, t3_dir)
     entries = _cached_summaries(data_dir / "gemini_repeats_cache.json", paths, summarize_gemini_reads, now)
     return combine_reads(
         entries,
@@ -904,6 +932,8 @@ def load_repeats(
     lookback_days: int = 30,
     session_projects: dict[str, str] | None = None,
     t3_meta: dict[str, Any] | None = None,
+    claude_files: list[tuple[Path, float]] | None = None,
+    transcripts: list[Path] | None = None,
 ) -> dict[str, Any]:
     """Load repeated file-read stats for Claude and Gemini (always kept separate)."""
     data_dir.mkdir(parents=True, exist_ok=True)
@@ -915,6 +945,7 @@ def load_repeats(
             lookback_days,
             session_projects=session_projects,
             t3_meta=t3_meta,
+            claude_files=claude_files,
         ),
         "gemini": load_gemini_repeats(
             gemini_dir,
@@ -924,6 +955,7 @@ def load_repeats(
             lookback_days,
             session_projects=session_projects,
             t3_meta=t3_meta,
+            transcripts=transcripts,
         ),
     }
 

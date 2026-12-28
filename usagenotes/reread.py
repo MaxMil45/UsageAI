@@ -6,8 +6,8 @@ import collections
 import statistics
 from typing import Any
 
-# Relative API-equivalent price ratios (new input = 1.0x).
-# Subscriptions do not bill strictly by these ratios; they are an approximation.
+# Relative API-equivalent price weights (new input = 1.0x).
+# Subscriptions do not bill strictly by these weights; they are an approximation.
 COST_RATIOS: dict[str, dict[str, Any]] = {
     "claude": {
         "input": 1.0,
@@ -18,7 +18,7 @@ COST_RATIOS: dict[str, dict[str, Any]] = {
         "output": 5.0,
         "model_weighted": True,
         "note": (
-            "Approximate API list-price ratios (1x new input, 0.1x cache read, "
+            "Approximate API list-price weights (1x new input, 0.1x cache read, "
             "1.25x 5-minute cache write, 2x 1-hour cache write, 5x output), "
             "weighted by model family (opus 1.0, fable 2.0, sonnet 0.6, haiku 0.2). "
             "This is an approximation of how a subscription counts, not exact billing."
@@ -33,7 +33,7 @@ COST_RATIOS: dict[str, dict[str, Any]] = {
         "output": 4.0,
         "model_weighted": False,
         "note": (
-            "Approximate relative ratios (1x new input, 0.1x cache read, "
+            "Approximate relative price weights (1x new input, 0.1x cache read, "
             "1.5x cache write when logged, 4x output). "
             "This is an approximation of how a subscription counts, not exact billing."
         ),
@@ -47,7 +47,7 @@ COST_RATIOS: dict[str, dict[str, Any]] = {
         "output": 4.0,
         "model_weighted": False,
         "note": (
-            "Approximate relative ratios (1x new input, 0.1x cache read, "
+            "Approximate relative price weights (1x new input, 0.1x cache read, "
             "1.5x cache write when logged, 4x output). "
             "The Gemini percentage is not saved in the files read here; this is an approximation."
         ),
@@ -86,9 +86,39 @@ WHAT_IF_METHOD_NOTE = (
 )
 
 
+def format_what_if_effect(savings_low_pct: float, savings_high_pct: float, *, decimals: int = 1) -> str:
+    """Turn savings percentages (positive = cheaper, negative = costlier) into plain English."""
+    lo_sav = round(float(savings_low_pct), decimals)
+    hi_sav = round(float(savings_high_pct), decimals)
+    if lo_sav == 0.0 and hi_sav == 0.0:
+        return "no change"
+    # Cost change = -savings: positive cost change means MORE expensive.
+    cost_lo = -hi_sav
+    cost_hi = -lo_sav
+    fmt = f"{{:.{decimals}f}}%"
+    if cost_lo >= 0:
+        a, b = fmt.format(abs(cost_lo)), fmt.format(abs(cost_hi))
+        return f"{a} more" if a == b else f"{a} to {b} more"
+    if cost_hi <= 0:
+        a, b = fmt.format(abs(cost_hi)), fmt.format(abs(cost_lo))
+        return f"{a} less" if a == b else f"{a} to {b} less"
+    return f"{fmt.format(abs(cost_lo))} less to {fmt.format(abs(cost_hi))} more"
+
+
 def claude_weight(model: str) -> float:
     low = (model or "").lower()
     return next((v for name, v in CLAUDE_MODEL_WEIGHT.items() if name in low), 1.0)
+
+
+def claude_cache_write_weighted_tokens(cc: int, cc_5m: int = 0, cc_1h: int = 0) -> float:
+    """Price-weighted Claude cache-write tokens (1.25x 5-min, 2.0x 1-hour, 2.0x unsplit)."""
+    if cc <= 0:
+        return 0.0
+    r = COST_RATIOS["claude"]
+    if (cc_5m > 0 or cc_1h > 0) and (cc_5m + cc_1h) <= cc:
+        c_other = cc - cc_5m - cc_1h
+        return cc_5m * r["cache_write_5m"] + cc_1h * r["cache_write_1h"] + c_other * r["cache_write_other"]
+    return cc * r["cache_write_other"]
 
 
 def step_token_costs(
@@ -131,6 +161,27 @@ def _bucket_label(ctx_tokens: int) -> str:
     return SIZE_BUCKETS[-1][0]
 
 
+def _step_cost_total(
+    r_in: float,
+    r_cr: float,
+    r_c5: float,
+    r_c1h: float,
+    r_co: float,
+    r_out: float,
+    inp: int,
+    cr: int,
+    cc: int,
+    out: int,
+    cc_5m: int,
+    cc_1h: int,
+    scale: float,
+) -> float:
+    if (cc_5m > 0 or cc_1h > 0) and (cc_5m + cc_1h) <= cc:
+        c_other = cc - cc_5m - cc_1h
+        return (inp * r_in + cr * r_cr + cc_5m * r_c5 + cc_1h * r_c1h + c_other * r_co + out * r_out) * scale
+    return (inp * r_in + cr * r_cr + cc * r_co + out * r_out) * scale
+
+
 def _simulate_compaction_stream(
     steps: list[dict[str, Any]],
     *,
@@ -144,20 +195,32 @@ def _simulate_compaction_stream(
     if not steps:
         return {"sim_cost": 0.0, "summary_cost": 0.0, "summary_reread": 0.0, "compactions": 0.0}
 
+    r_in = float(r["input"])
+    r_cr = float(r["cache_read"])
+    r_c5 = float(r["cache_write_5m"])
+    r_c1h = float(r["cache_write_1h"])
+    r_co = float(r["cache_write_other"])
+    r_out = float(r["output"])
+    read_rate = r_in if cold_summary_read else r_cr
+
     # First real (ctx > 0) step determines the starting context floor.
-    non_zero = [int(s["ctx"]) for s in steps if int(s["ctx"]) > 0]
-    if not non_zero:
+    base_ctx = 0
+    for s in steps:
+        c = s["ctx"]
+        if c > 0:
+            base_ctx = c
+            break
+    if base_ctx <= 0:
         return {"sim_cost": 0.0, "summary_cost": 0.0, "summary_reread": 0.0, "compactions": 0.0}
-    base_ctx = non_zero[0]
     # Dominant cache-write rate for this stream (1h if >= 50% of writes were 1h).
-    tot_5m = sum(int(s.get("cc_5m") or 0) for s in steps)
-    tot_1h = sum(int(s.get("cc_1h") or 0) for s in steps)
+    tot_5m = sum(s["cc_5m"] for s in steps)
+    tot_1h = sum(s["cc_1h"] for s in steps)
     if tot_1h > 0 and tot_1h >= tot_5m:
-        write_ratio = float(r["cache_write_1h"])
+        write_ratio = r_c1h
     elif tot_5m > 0:
-        write_ratio = float(r["cache_write_5m"])
+        write_ratio = r_c5
     else:
-        write_ratio = float(r["cache_write_other"])
+        write_ratio = r_co
 
     saved = 0
     active_summary = 0
@@ -166,31 +229,22 @@ def _simulate_compaction_stream(
     summary_cost = 0.0
     summary_reread = 0.0
     compactions = 0
+    new_ctx = base_ctx + summary_tokens
+    can_compact = new_ctx < threshold
 
     for i, s in enumerate(steps):
-        raw_ctx = int(s["ctx"])
-        inp = int(s["input"])
-        cr = int(s["cache_read"])
-        cc = int(s["cache_create"])
-        cc_5m = int(s.get("cc_5m") or 0)
-        cc_1h = int(s.get("cc_1h") or 0)
-        out = int(s["output"])
-        w = float(s["weight"])
-        scale = w / 1e6
+        raw_ctx = s["ctx"]
+        inp = s["input"]
+        cr = s["cache_read"]
+        cc = s["cache_create"]
+        cc_5m = s["cc_5m"]
+        cc_1h = s["cc_1h"]
+        out = s["output"]
+        scale = s["weight"] / 1e6
 
         # Ignore zero-context synthetic/placeholder rows when tracking compaction state.
         if raw_ctx <= 0:
-            comps = step_token_costs(
-                provider=provider,
-                inp=inp,
-                cr=cr,
-                cc=cc,
-                out=out,
-                cc_5m=cc_5m,
-                cc_1h=cc_1h,
-                weight=w,
-            )
-            sim_cost += sum(comps.values())
+            sim_cost += _step_cost_total(r_in, r_cr, r_c5, r_c1h, r_co, r_out, inp, cr, cc, out, cc_5m, cc_1h, scale)
             continue
 
         # If the log itself already compacted (sharp drop > 30% and > 50k tokens),
@@ -200,59 +254,49 @@ def _simulate_compaction_stream(
             active_summary = 0
             if raw_ctx < base_ctx:
                 base_ctx = raw_ctx
+                new_ctx = base_ctx + summary_tokens
+                can_compact = new_ctx < threshold
         prev_raw_ctx = raw_ctx
 
-        min_floor = min(raw_ctx, base_ctx + active_summary)
-        sim_ctx = max(min_floor, raw_ctx - saved)
+        min_floor = base_ctx + active_summary
+        if raw_ctx < min_floor:
+            min_floor = raw_ctx
+        sim_ctx = raw_ctx - saved
+        if sim_ctx < min_floor:
+            sim_ctx = min_floor
 
-        new_ctx = base_ctx + summary_tokens
-        if i > 0 and sim_ctx > threshold and new_ctx < threshold:
+        if i > 0 and sim_ctx > threshold and can_compact:
             # Trigger compaction before this step (strictly reduces context below threshold).
-            read_rate = float(r["input"]) if cold_summary_read else float(r["cache_read"])
-            c_make = (
-                sim_ctx * read_rate
-                + summary_tokens * float(r["output"])
-                + new_ctx * write_ratio
-            ) * scale
+            c_make = (sim_ctx * read_rate + summary_tokens * r_out + new_ctx * write_ratio) * scale
             summary_cost += c_make
             sim_cost += c_make
             compactions += 1
-            saved = max(0, raw_ctx - new_ctx)
+            saved = raw_ctx - new_ctx if raw_ctx > new_ctx else 0
             active_summary = summary_tokens
             sim_ctx = new_ctx
 
         # Apply saved reduction to cache_read first (old history), then cache_create.
-        removed = max(0, raw_ctx - sim_ctx)
-        rem_from_cr = min(cr, removed)
+        removed = raw_ctx - sim_ctx if raw_ctx > sim_ctx else 0
+        rem_from_cr = cr if cr < removed else removed
         sim_cr = cr - rem_from_cr
         rem_left = removed - rem_from_cr
-        rem_from_cc = min(cc, rem_left)
+        rem_from_cc = cc if cc < rem_left else rem_left
         sim_cc = cc - rem_from_cc
 
         # Adjust 5m/1h proportionally if split exists.
         if cc > 0 and (cc_5m + cc_1h) > 0:
             frac = sim_cc / cc
             sim_5m = int(round(cc_5m * frac))
-            sim_1h = max(0, sim_cc - sim_5m)
+            sim_1h = sim_cc - sim_5m if sim_cc > sim_5m else 0
         else:
             sim_5m = 0
             sim_1h = 0
 
-        comps = step_token_costs(
-            provider=provider,
-            inp=inp,
-            cr=sim_cr,
-            cc=sim_cc,
-            out=out,
-            cc_5m=sim_5m,
-            cc_1h=sim_1h,
-            weight=w,
-        )
-        sim_cost += sum(comps.values())
+        sim_cost += _step_cost_total(r_in, r_cr, r_c5, r_c1h, r_co, r_out, inp, sim_cr, sim_cc, out, sim_5m, sim_1h, scale)
 
         if active_summary > 0:
-            rr_toks = min(sim_cr, active_summary)
-            summary_reread += rr_toks * float(r["cache_read"]) * scale
+            rr_toks = sim_cr if sim_cr < active_summary else active_summary
+            summary_reread += rr_toks * r_cr * scale
 
     return {
         "sim_cost": sim_cost,
@@ -478,7 +522,9 @@ def analyze_rereading_provider(
         ),
         "note": (
             "First step prompt size (input + cache read + cache write) of each chat; "
-            "counts up to that size of every later cache read as starting text read again."
+            "counts up to that size of every later cache read as starting text read again "
+            "(already inside cache read, not extra)."
+            + (" Share includes subagents' starting text." if scope_label == "main chats" else "")
         ),
     }
 
