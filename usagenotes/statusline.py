@@ -20,6 +20,7 @@ import datetime as dt
 import json
 import math
 import os
+import re
 import shlex
 import sys
 import time
@@ -31,9 +32,12 @@ from usagenotes.readings import _AUTO, SAME_HIT, record_readings
 DEFAULT_ROOT = Path(__file__).resolve().parent.parent
 MAX_STDIN_BYTES = 1_048_576
 MIN_PCT_CHANGE = 0.5  # ignore sub-0.5 percentage point jitter so readings.jsonl stays compact
+STALE_PCT = 1.0  # more than rounding between sources: an old number sent again
 LOCK_TIMEOUT = 0.15  # keep status line responsive even under heavy contention
 LOCK_STALE = 5.0  # treat an older lock file as abandoned
 NO_LIMITS_LINE = "No Claude limits yet"
+
+_PLAIN_PATH = re.compile(r"[\w:/.\-]+")
 
 _WINDOWS = (
     ("session", "five_hour"),
@@ -166,6 +170,29 @@ def _load_existing_readings(path: Path) -> list[dict[str, Any]]:
     return out
 
 
+def _is_stale(existing: list[dict[str, Any]], new: dict[str, Any]) -> bool:
+    """True when a window that has not ended shows less used than already recorded.
+
+    An idle Claude Code window sends its old limits again, for example when its permission
+    mode changes. Use never falls before the reset, so those numbers are out of date.
+    """
+    for key in ("session", "week"):
+        n_left = _as_finite_float(new.get(f"{key}_left"))
+        n_res = _as_finite_float(new.get(f"{key}_resets_at"))
+        if n_left is None or n_res is None:
+            continue
+        for old in existing:
+            if old.get("provider") != "claude" or old.get("source") not in _AUTO or old["at"] > new["at"]:
+                continue
+            o_left = _as_finite_float(old.get(f"{key}_left"))
+            o_res = _as_finite_float(old.get(f"{key}_resets_at"))
+            if o_left is None or o_res is None or abs(n_res - o_res) >= SAME_HIT:
+                continue
+            if n_left - o_left > STALE_PCT:
+                return True
+    return False
+
+
 def _meaningful_change(existing: list[dict[str, Any]], new: dict[str, Any]) -> bool:
     """True when `new` differs meaningfully from the latest automatic Claude reading <= new['at']."""
     candidates = [
@@ -257,7 +284,7 @@ def _try_save_reading(data_dir: Path, reading: dict[str, Any]) -> bool:
             if not locked:
                 return False
             existing = _load_existing_readings(readings_path)
-            if not _meaningful_change(existing, reading):
+            if _is_stale(existing, reading) or not _meaningful_change(existing, reading):
                 return False
             record_readings(data_dir, "claude", [reading], [], existing_readings=existing)
             return True
@@ -270,7 +297,9 @@ def build_statusline_command(python_exe: str | None = None, script_path: Path | 
     exe = python_exe or sys.executable
     script = script_path or Path(__file__).resolve()
     if os.name == "nt":
-        return f'"{Path(exe).as_posix()}" "{script.as_posix()}"'
+        parts = [Path(exe).as_posix(), script.as_posix()]
+        # Without Git Bash, Claude Code uses PowerShell, which does not run a quoted program path.
+        return " ".join(p if _PLAIN_PATH.fullmatch(p) else f'"{p}"' for p in parts)
     return f"{shlex.quote(exe)} {shlex.quote(str(script))}"
 
 
@@ -309,6 +338,8 @@ def _setup_text(settings_path: Path, data_dir: Path | None = None) -> str:
         "Requires Claude Code v2.1.80 or newer. Limits appear after the first reply of a session",
         "on Claude Pro, Max, or Ultra plans (not plain API-key billing).",
     ]
+    if os.name == "nt" and command.startswith('"'):
+        lines.extend(["", "Without Git Bash, Claude Code uses PowerShell: put \"& \" (and, space) before the command."])
     if err:
         lines.extend(["", f"Note: {err}"])
     elif existing is not None:

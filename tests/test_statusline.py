@@ -209,6 +209,30 @@ class StatuslineTests(unittest.TestCase):
         self.assertEqual([r["session_left"] for r in rows], [60.0, 59.4, 59.4])
         self.assertEqual(rows[-1]["session_resets_at"], reset_5h + 900)
 
+    def test_idle_window_with_old_numbers_is_not_saved_as_new(self) -> None:
+        reset_5h, reset_7d = int(NOW + 2 * HOUR), int(NOW + 48 * HOUR)
+
+        def send(five: float, week: float, at: float, r5: int = reset_5h) -> None:
+            body = _payload(five_hour={"used_percentage": five, "resets_at": r5},
+                            seven_day={"used_percentage": week, "resets_at": reset_7d})
+            self.assertEqual(_run_main(json.dumps(body), self.data, now=at)[0], 0)
+
+        send(20, 10, NOW)
+        send(40, 13, NOW + 60)
+        send(20, 10, NOW + 120)  # the idle window sends its old limits again
+        self.assertEqual(load_readings(self.data)[-1]["session_left"], 60.0)
+        self.assertEqual(load_readings(self.data)[-1]["at"], NOW + 60)
+        send(45, 14, NOW + 180)
+        self.assertEqual(load_readings(self.data)[-1]["session_left"], 55.0)
+        send(3, 15, NOW + 3 * HOUR, r5=int(NOW + 7 * HOUR))  # a new session starts low
+        self.assertEqual(load_readings(self.data)[-1]["session_left"], 97.0)
+
+    @unittest.skipUnless(os.name == "nt", "Windows paths")
+    def test_windows_command_is_quoted_only_when_needed(self) -> None:
+        build = statusline.build_statusline_command
+        self.assertEqual(build(r"C:\Py\python.exe", Path(r"C:\a\s.py")), "C:/Py/python.exe C:/a/s.py")
+        self.assertEqual(build(r"C:\My Py\python.exe", Path(r"C:\a\s.py")), '"C:/My Py/python.exe" C:/a/s.py')
+
     def test_locked_damaged_or_unwritable_storage_never_breaks_statusline(self) -> None:
         # Locked readings.jsonl (PermissionError on read): do not overwrite, exit 0
         self.data.mkdir(parents=True)
@@ -392,7 +416,7 @@ class StatuslineTests(unittest.TestCase):
         cmd = statusline.build_statusline_command(python_exe=sys.executable, script_path=script)
         self.assertIn("My Usage Notes", cmd)
         if os.name == "nt":
-            self.assertIn('" "', cmd)
+            self.assertTrue(cmd.endswith('"'), cmd)
             self.assertNotIn("\\", cmd)
 
 
