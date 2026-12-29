@@ -40,7 +40,9 @@ It never opens sign-in files, tokens, `.env`, credential stores, or `server-owne
 
 ## Real readings
 
-With T3 Code installed, each run picks up the session and week percentages T3 Code last saved for Claude, ChatGPT/Codex and Gemini (`~/.t3/caches`). Only the percentages, reset times and check time are read, and nothing is asked over the network. The summary shows the age of the reading and how many percentage points are estimated. Distinct checks are kept locally, including checks in the same session. Only the latest T3 check per session feeds calibration.
+With T3 Code installed, each run picks up the session and week percentages T3 Code last saved for Claude, ChatGPT/Codex and Gemini (`~/.t3/caches`). Codex also writes its limits directly into its own session logs, so UsageNotes reads those automatically. Only the percentages, reset times and check time are read, and nothing is asked over the network. The summary shows the age of the reading and how many percentage points are estimated. Distinct checks are kept locally, including checks in the same session. Only the latest automatic check (`t3` or `statusline`) per session feeds calibration.
+
+For Claude Code (v2.1.80 or newer) without T3 Code, run `python -m usagenotes statusline --setup`. It prints a `statusLine` command snippet for `~/.claude/settings.json` with the full path for your computer (and never edits your settings). Claude Code pipes session JSON to that command on standard input (see [Claude Code status line documentation](https://code.claude.com/docs/en/statusline)). UsageNotes reads only `rate_limits.five_hour` and `rate_limits.seven_day` (`used_percentage`, 0–100, and `resets_at`, Unix epoch seconds) — both are absent before the first reply of a session and for plain API-key billing. Every other field (paths, session IDs, costs, model names) is ignored and never saved. It skips writing when nothing changed by at least 0.5 percentage points or a reset time shifted by less than 10 minutes, and never scans logs. Pass `--quiet` to record silently when chaining inside an existing status line script.
 
 The report saves the displayed five-hour estimate locally. The next comparable reading is checked against it and against repeating the previous percentage. The accuracy line uses only figures recorded at the time. A missing prediction stays missing, even if logs arrive later.
 
@@ -68,11 +70,14 @@ python -m usagenotes note codex --clear
 
 Notes are stored in `data/provider_notes.json` (gitignored). `--stop-at` accepts 1 to 100; omitting it on an update keeps the saved limit, and omitting the note text keeps the saved note. Notes are flattened to one line (up to 200 characters) and escaped in the HTML report.
 
-In `plan`, a fast-drop line reports only what was measured (never a prediction) when the newest real reading (`manual`, `t3`, or `meter`) is in the current active session, is at most 60 minutes old, and is at least 15 percentage points higher than an earlier real reading from the same session (reset times within 10 minutes, 1 to 60 minutes apart) at a rate of at least 1.0 percentage point per minute. For example: `Fast drop: Went from 43% to 69% in 14 minutes (18:23 to 18:37).` It does not warn on smaller or slower rises, across a session reset, on missing reset times, on old readings, or on a single reading alone.
+In `plan`, a fast-drop line reports only what was measured (never a prediction) when the newest real reading (`manual`, `t3`, `statusline`, or `meter`) is in the current active session, is at most 60 minutes old, and is at least 15 percentage points higher than an earlier real reading from the same session (reset times within 10 minutes, 1 to 60 minutes apart) at a rate of at least 1.0 percentage point per minute. For example: `Fast drop: Went from 43% to 69% in 14 minutes (18:23 to 18:37).` It does not warn on smaller or slower rises, across a session reset, on missing reset times, on old readings, or on a single reading alone.
 
 ## Every command
 
 ```powershell
+# Print the Claude Code status line snippet without changing any settings file
+python -m usagenotes statusline --setup
+
 # Run, print a short summary, update notes, and write data/report.html
 python -m usagenotes
 

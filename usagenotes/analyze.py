@@ -426,7 +426,7 @@ def _allowance_rows(
             add(label, "0% used (rough)", 0.0, True, [earlier, "No session running in the logs."], None, None)
         elif key == "claude":
             add(label, "no percentage yet", None, True,
-                [earlier, "Enter a reading with: python -m usagenotes reading claude"], claude_now.get("resets_at"), None)
+                [earlier, "Record it automatically: python -m usagenotes statusline --setup. Or type it in: python -m usagenotes reading claude"], claude_now.get("resets_at"), None)
         else:
             add(label, "no reading", None, True,
                 [earlier, f"Enter one with: python -m usagenotes reading {key}"], None, None)

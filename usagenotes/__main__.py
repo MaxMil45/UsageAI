@@ -493,6 +493,11 @@ def main(argv: list[str] | None = None) -> int:
     if argv and argv[0] == "reading":
         return _reading_main(argv[1:])
 
+    # `python -m usagenotes statusline` records Claude Code status line rate limits.
+    if argv and argv[0] == "statusline":
+        from .statusline import main as statusline_main
+        return statusline_main(argv[1:])
+
     # `python -m usagenotes note codex "Runs out fast" --stop-at 60`
     if argv and argv[0] == "note":
         return note_main(argv[1:], DEFAULT_ROOT / "data")

@@ -10,7 +10,7 @@ from collections import Counter
 from pathlib import Path
 
 from .parsers import load_antigravity_data, load_claude_data, load_codex_data
-from .readings import (SAME_HIT, WINDOW, _replaced_by, _used, claude_steps,
+from .readings import (SAME_HIT, WINDOW, _AUTO, _EXACT, _replaced_by, _used, claude_steps,
                        codex_steps, current_state, gemini_steps, load_readings)
 
 PROVIDERS = ("claude", "codex", "gemini")
@@ -47,7 +47,7 @@ def replay(rows, steps):
         if r.get("session_left") is None:
             excluded["no session"] += 1
             continue
-        if r["source"] not in ("manual", "t3", "meter"):
+        if r["source"] not in (*_EXACT, "meter"):
             hits.append(r)
             continue
         key = r["at"], r["session_left"], r.get("session_resets_at")
@@ -84,7 +84,7 @@ def replay(rows, steps):
                     pairs.append((previous, target, round(min(100, state["used_pct"]))))
             if reason:
                 excluded[reason] += 1
-        if target["source"] == "t3":
+        if target["source"] in _AUTO:
             history = [r for r in history if not _replaced_by(r, target)]
         if target["source"] == "meter":
             history = [r for r in history if r["source"] != "meter"]
@@ -122,7 +122,7 @@ def score(pairs):
 def recorded_line(rows, provider, now):
     """Score only the first check after a display, with the same preceding reading."""
     checks = sorted((r for r in rows if r["provider"] == provider and r["at"] <= now
-                     and r.get("source") in ("manual", "t3", "meter")
+                     and r.get("source") in (*_EXACT, "meter")
                      and r.get("session_left") is not None), key=lambda r: r["at"])
     pairs = []
     for prior, target in zip(checks, checks[1:]):

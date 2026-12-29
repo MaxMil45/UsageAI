@@ -52,7 +52,8 @@ _T3_CACHES = {
     "codex": ("codex.json", "primary", "secondary"),
     "gemini": ("antigravity.json", "gemini-5h", "gemini-weekly"),
 }
-_EXACT = ("manual", "t3")  # sources that state a real percentage
+_AUTO = ("t3", "statusline")  # automatic sources that keep one reading per session for calibration
+_EXACT = ("manual", *_AUTO)  # sources that state a real percentage
 
 Steps = list[tuple[float, float]]  # (time, weighted token units)
 
@@ -212,7 +213,12 @@ def load_readings(data_dir: Path) -> list[dict[str, Any]]:
             obj = json.loads(line)
         except ValueError:
             continue
-        if isinstance(obj, dict) and obj.get("provider") and obj.get("at") is not None:
+        if (
+            isinstance(obj, dict)
+            and obj.get("provider")
+            and isinstance(obj.get("at"), (int, float))
+            and not isinstance(obj.get("at"), bool)
+        ):
             out.append(obj)
     return out
 
@@ -254,8 +260,8 @@ def read_t3_reading(t3_dir: Path, provider: str, now: float) -> dict[str, Any] |
 
 
 def _replaced_by(old: dict[str, Any], new: dict[str, Any]) -> bool:
-    """Keep one T3 Code reading per session, so frequent runs do not crowd out older sessions."""
-    if old.get("source") != "t3" or old["provider"] != new["provider"] or old["at"] > new["at"]:
+    """Keep one automatic reading per session, so frequent runs do not crowd out older sessions."""
+    if old.get("source") not in _AUTO or old["provider"] != new["provider"] or old["at"] > new["at"]:
         return False
     if old["at"] == new["at"] or old.get("session_left") == 100:
         return True
@@ -337,7 +343,7 @@ def record_readings(
     for r in readings:
         if r["provider"] != provider or r.get("source") == "meter":
             continue
-        if r.get("source") == "t3":
+        if r.get("source") in _AUTO:
             active = [old for old in active if not _replaced_by(old, r)]
         active.append(r)
     previous_reset: float | None = None
