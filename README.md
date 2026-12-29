@@ -23,7 +23,15 @@ That opens a sample report made from invented chats, without reading your own lo
 python -m usagenotes --open
 ```
 
-Claude Code logs work straight away. To turn token counts into percentages, the tool needs a real reading. T3 Code users get this automatically. Everyone else types in what the usage page shows:
+Claude Code and Codex logs work straight away. To turn token counts into percentages, the tool needs a real reading. Codex already logs its limits and T3 Code users get readings automatically. For Claude Code (v2.1.80 or newer), set up the status line command once:
+
+```bash
+python -m usagenotes statusline --setup
+```
+
+That only prints a snippet to paste into `~/.claude/settings.json`; it never edits your settings. It records only session and weekly percentages, reset times and the time of the reading. If you already have a status line, it explains how to keep both.
+
+As a fallback (for Gemini without T3 Code, older Claude Code, or a manual check), type in what the usage page shows:
 
 ```bash
 python -m usagenotes reading claude --session-left 40 --session-resets-in 3h
