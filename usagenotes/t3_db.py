@@ -16,6 +16,9 @@ from typing import Any
 
 from .privacy import sanitize_label
 
+# How long to wait for T3 Code to finish writing before giving up on its database.
+LOCK_WAIT_SECONDS = 3.0
+
 
 def _parse_iso(raw: Any) -> float | None:
     if not raw or not isinstance(raw, str):
@@ -125,7 +128,7 @@ def load_t3_metadata(t3_dir: Path) -> dict[str, Any]:
     uri = f"file:{db_path.as_posix()}?mode=ro"
     con: sqlite3.Connection | None = None
     try:
-        con = sqlite3.connect(uri, uri=True, timeout=3.0)
+        con = sqlite3.connect(uri, uri=True, timeout=LOCK_WAIT_SECONDS)
         tables = {
             r[0]
             for r in con.execute(

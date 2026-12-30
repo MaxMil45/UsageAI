@@ -6,6 +6,7 @@ import tempfile
 import unittest
 from datetime import datetime, timezone
 from pathlib import Path
+from unittest import mock
 
 from usagenotes import actions
 from usagenotes.actions import action_of, advice, load_actions, opening_of, summarize_file
@@ -296,8 +297,9 @@ class GeminiActionTests(unittest.TestCase):
         writer.execute("CREATE TABLE orchestration_v2_projection_provider_threads (thread_id TEXT)")
         writer.execute("BEGIN EXCLUSIVE")
         try:
-            self.assertFalse(load_t3_metadata(lock_dir)["available"])
-            self.assertFalse(actions.load_gemini_actions(self.gemini, lock_dir, self.data, NOW)["available"])
+            with mock.patch("usagenotes.t3_db.LOCK_WAIT_SECONDS", 0.1):
+                self.assertFalse(load_t3_metadata(lock_dir)["available"])
+                self.assertFalse(actions.load_gemini_actions(self.gemini, lock_dir, self.data, NOW)["available"])
         finally:
             writer.execute("ROLLBACK")
             writer.close()
