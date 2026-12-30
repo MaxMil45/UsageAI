@@ -119,7 +119,7 @@ def score(pairs):
             f"{baseline:.2f} percentage points ({verdict}{caution})")
 
 
-def recorded_line(rows, provider, now):
+def recorded_pairs(rows, provider, now):
     """Score only the first check after a display, with the same preceding reading."""
     checks = sorted((r for r in rows if r["provider"] == provider and r["at"] <= now
                      and r.get("source") in (*_EXACT, "meter")
@@ -130,7 +130,71 @@ def recorded_line(rows, provider, now):
         if (shown and prior["at"] == shown["at"] and prior["session_left"] == shown["session_left"]
                 and prior["at"] <= shown["shown_at"] < target["at"] and not exclusion(shown, target)):
             pairs.append((shown, target, shown["used"]))
+    return pairs
+
+
+def recorded_line(rows, provider, now):
+    pairs = recorded_pairs(rows, provider, now)
     return "Accuracy (recorded at the time): " + score(pairs)
+
+
+def age_group(seconds):
+    if seconds < 900:
+        return "under 15 min"
+    if seconds < 3600:
+        return "15 to under 60 min"
+    return "60 min or more"
+
+
+def age_detail(rows, provider, now, state):
+    """Only show evidence matching a current five-hour reading."""
+    if not state or state.get("session_left") is None:
+        return None
+    if (state.get("session_resets_at") or state["at"] + 5 * 3600) <= now:
+        return None
+    age = now - state["at"]
+    if age < 0:
+        return None
+    label = age_group(age)
+    groups = recorded_groups(rows, provider, now)
+    pairs = groups[label]
+    warning = " Refresh the reading before planning a long job." if age >= 3600 else ""
+    if len(pairs) < 10:
+        return (f"Readings {label} old: insufficient evidence ({len(pairs)}/10 checks)."
+                f"{warning}")
+    errors = sorted(abs(predicted - (100 - b["session_left"])) for _, b, predicted in pairs)
+    p90 = errors[(9 * len(errors) - 1) // 10]
+    resets = sorted(b["session_resets_at"] for _, b, _ in pairs)
+    windows = []
+    for reset in resets:
+        if not windows or reset - windows[-1] >= SAME_HIT:
+            windows.append(reset)
+    sample = ("All checks came from one session window." if len(windows) == 1
+              else f"Checks span {len(windows)} session windows.")
+    return (f"Past estimates with readings {label} old: {score(pairs)}. "
+            f"90% of historical errors were at most {p90:.2f} percentage points. {sample} "
+            f"Compared with the next check, including intervening use.{warning}")
+
+
+def recorded_groups(rows, provider, now):
+    """Group by age at display, never by the later verification time."""
+    groups = {"under 15 min": [], "15 to under 60 min": [], "60 min or more": []}
+    for pair in recorded_pairs(rows, provider, now):
+        shown = pair[0]
+        age = shown["shown_at"] - shown["at"]
+        groups[age_group(age)].append(pair)
+    return groups
+
+
+def age_summaries(rows, provider, now):
+    groups = recorded_groups(rows, provider, now)
+    return {label: score(pairs) if len(pairs) >= 10 else f"{len(pairs)} of 10 pairs, insufficient evidence"
+            for label, pairs in groups.items()}
+
+
+def recorded_by_age(rows, provider, now):
+    for label, summary in age_summaries(rows, provider, now).items():
+        yield f"{label}: {summary}"
 
 
 def main():
@@ -162,6 +226,10 @@ def main():
     if not args.counts_only:
         for provider, result in results.items():
             print(provider, score(result[0]))
+        print("Recorded estimates by reading age when displayed (compared with the next check)")
+        for provider in PROVIDERS:
+            for line in recorded_by_age(rows, provider, now):
+                print(provider, line)
         print("Checks within a window are related. Frequent updates can favour repeating the last reading.")
 
 

@@ -7,7 +7,7 @@ import tempfile
 import unittest
 from pathlib import Path
 
-from usagenotes.accuracy import OFFER_EDGES, exclusion, recorded_line, replay, score
+from usagenotes.accuracy import OFFER_EDGES, age_detail, exclusion, recorded_by_age, recorded_line, replay, score
 from usagenotes.analyze import analyze_now
 from usagenotes.parsers import load_codex_data
 from usagenotes.readings import current_state, load_readings, record_readings, save_display
@@ -59,6 +59,42 @@ class AccuracyTests(unittest.TestCase):
             self.assertIn("1 pair, median absolute error 1.00 vs repeating the last reading 6.00", line)
             self.assertIn("not enough readings", recorded_line(rows, "claude", T + 15))
 
+    def test_recorded_age_uses_display_time_and_ignores_future_checks(self):
+        rows = []
+        for i, age in enumerate([899] * 10 + [900, 3599, 3600, 4000]):
+            at = T + i * 20000
+            prior = dict(reading(at), session_resets_at=at + 18000)
+            shown = dict(prior, shown_at=at + age, used=44)
+            rows.extend([prior, dict(prior, at=at + age + 30, session_left=55, shown=shown)])
+        now = rows[-1]["at"] - 1
+        young, middle, old = recorded_by_age(rows, "claude", now)
+        self.assertIn("10 pairs, median absolute error 1.00 vs repeating the last reading 5.00", young)
+        self.assertIn("2 of 10 pairs", middle)
+        self.assertIn("1 of 10 pairs, insufficient evidence", old)
+        self.assertTrue(all("0 of 10" in line for line in recorded_by_age(rows, "codex", now)))
+
+    def test_age_detail_reports_tail_error_and_single_window(self):
+        rows = [reading()]
+        for i in range(10):
+            prior = rows[-1]
+            shown = {k: v for k, v in prior.items() if k != "shown"}
+            shown.update(shown_at=prior["at"] + 1, used=40 + i)
+            rows.append(reading(prior["at"] + 10, shown=shown))
+        line = age_detail(rows, "claude", T + 101, rows[-1])
+        self.assertIn("8.00 percentage points", line)
+        self.assertIn("one session window", line)
+
+    def test_age_detail_matches_only_current_readings(self):
+        state = dict(reading(), session_resets_at=T + 7200)
+        self.assertIsNone(age_detail([], "claude", T + 7200, state))
+        self.assertIsNone(age_detail([], "claude", T, None))
+        line = age_detail([], "claude", T + 3600, state)
+        self.assertIn("60 min or more", line)
+        self.assertIn("Refresh", line)
+        self.assertIn("0/10 checks", line)
+        self.assertNotIn("Compared with", line)
+        self.assertIn("insufficient evidence", line)
+
     def test_age_and_estimated_part_are_capped_at_the_displayed_limit(self):
         data = {"readings": [reading(left=5, units=950)],
                 "msgs": [{"ts": T + 1, "units": 200, "session_id": "a", "stream_id": "a"}]}
@@ -80,3 +116,19 @@ class AccuracyTests(unittest.TestCase):
             data = load_codex_data(root, {"files": {}}, T + 3)
             self.assertEqual(data["rate_limits"]["ts"], T + 2)
             self.assertEqual(len(data["checks"]), 2)
+
+    def test_provider_histories_stay_isolated(self):
+        rows = []
+        for i in range(10):
+            at = T + i * 20000
+            prior = dict(reading(at), session_resets_at=at + 18000)
+            shown = dict(prior, shown_at=at + 120, used=42)
+            rows.extend([prior, dict(prior, at=at + 150, session_left=55, shown=shown)])
+        now = rows[-1]["at"] + 1
+        claude_young = next(recorded_by_age(rows, "claude", now))
+        codex_lines = recorded_by_age(rows, "codex", now)
+        self.assertIn("10 pairs", claude_young)
+        self.assertTrue(all("0 of 10" in line for line in codex_lines))
+        detail = age_detail(rows, "codex", now, dict(reading(at=now - 60), provider="codex", session_resets_at=now + 3600))
+        self.assertIn("0/10 checks", detail)
+        self.assertNotIn("Compared with", detail)

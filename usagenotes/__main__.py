@@ -12,7 +12,7 @@ import webbrowser
 from pathlib import Path
 from typing import Any
 
-from .accuracy import PROVIDERS, codex_checks, recorded_line
+from .accuracy import PROVIDERS, age_detail, codex_checks, recorded_line
 from .actions import (
     RULES_VERSION as ACTION_RULES_VERSION,
     _ClaudeStepsReader,
@@ -415,6 +415,9 @@ def load_snapshot(
     sessions = [row for row in snapshot["now"]["allowance"] if row["label"].endswith("5 hours")]
     for provider, row in zip(PROVIDERS, sessions):
         row["detail"].append(recorded_line(archive, provider, now))
+        detail = age_detail(archive, provider, now, snapshot["now"]["readings"].get(provider))
+        if detail:
+            row["detail"].append(detail)
     if include_reviews:
         snapshot["reviews"] = summarize(load_reviews(args.data_dir))
     snapshot["actions"] = load_actions(args.claude_dir, args.data_dir, now, args.days, claude_files=claude_files)

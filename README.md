@@ -71,6 +71,14 @@ There is also a [fair test of models against each other](docs/details.md#fair-mo
 
 [How each estimate is made](docs/details.md#what-is-an-estimate)
 
+### Check how reading age affects estimates
+
+Run `python -m usagenotes.accuracy` for a local audit. The recorded section groups
+estimates by provider and the age of the reading when the estimate appeared.
+It compares each display with the next eligible check, so intervening activity
+can also affect the error. Groups below ten pairs show counts only. Several
+pairs can come from one session and are not independent trials.
+
 ## Tests
 
 The tests use invented data only:
@@ -83,3 +91,5 @@ python -m unittest discover -s tests
 
 - [Existing tools and what drives token use](docs/research.md)
 - [What others have found about token use](docs/what-others-found.md)
+
+[Project roadmap](ROADMAP.md)
