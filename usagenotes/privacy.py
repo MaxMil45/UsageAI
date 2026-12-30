@@ -34,7 +34,10 @@ _SECRET_PREFIX_RE = re.compile(
 )
 _SECRET_KV_RE = re.compile(
     r"\b(?:password|passwd|secret|token|api[_\-]?key|access[_\-]?key|private[_\-]?key|"
-    r"authorization|bearer|cookie|session[_\-]?id)\s*[:=]\s*\S+",
+    r"""authorization|bearer|cookie|session[_\-]?id)["']?\s*[:=]\s*"""
+    # Consume quoted values before token-level filters can split them.
+    # A truncated quote is private through the end of its line.
+    r"""(?:"(?:\\.|[^"\\\r\n])*"?|'(?:\\.|[^'\\\r\n])*'?|(?:basic|bearer)\s+\S+|\S+)""",
     re.IGNORECASE,
 )
 _BEARER_RE = re.compile(r"\bbearer\s+[A-Za-z0-9._\-+/=]{8,}", re.IGNORECASE)
@@ -168,10 +171,10 @@ def strip_sensitive(text: str) -> str:
     """Remove secrets, emails, URLs, paths, UUIDs, hashes, and long numbers."""
     if not text:
         return ""
-    out = _JWT_RE.sub(" ", text)
+    out = _SECRET_KV_RE.sub(" ", text)
+    out = _JWT_RE.sub(" ", out)
     out = _SECRET_PREFIX_RE.sub(" ", out)
     out = _BEARER_RE.sub(" ", out)
-    out = _SECRET_KV_RE.sub(" ", out)
     out = _EMAIL_RE.sub(" ", out)
     out = _URL_RE.sub(" ", out)
     out = _WIN_PATH_RE.sub(" ", out)

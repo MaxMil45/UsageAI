@@ -8,7 +8,7 @@ import tempfile
 from pathlib import Path
 from typing import Any
 
-CACHE_SCHEMA_VERSION = 7
+CACHE_SCHEMA_VERSION = 8  # Recompute labels and word counts after quoted-value redaction.
 
 
 def atomic_write_text(path: Path, content: str) -> None:

@@ -16,6 +16,7 @@ from usagenotes.check import check_message
 from usagenotes.coach import _excerpt, analyze, coach_lines, coach_main, read_chats, sample_chats, typed_text
 from usagenotes.coach_page import checker_script, render_page
 from usagenotes.parsers import list_claude_files
+from usagenotes.privacy import extract_word_counts
 from usagenotes.readings import CLAUDE_UNIT_RULES, load_readings, record_readings
 from usagenotes.repeats import summarize_claude_reads
 
@@ -113,6 +114,23 @@ class Page(unittest.TestCase):
         result = analyze(sample_chats(NOW), 30)
         self.assertNotIn("make my app better\u201d", render_page(result, [], examples=False))
         self.assertNotIn("<q>", render_page(result, [], examples=False))
+
+    def test_quoted_credentials_do_not_reach_examples_or_word_counts(self):
+        for entry in (
+            '{"password": "orchid glacier"}',
+            "api_key='orchid glacier'",
+            r'token="orchid \" glacier"',
+            'secret="orchid glacier',
+            'Authorization: Basic orchid',
+            'Authorization: Bearer orchid',
+        ):
+            with self.subTest(entry=entry):
+                text = "Revisit lighthouse " + entry + "\nwalnut"
+                for result in (_excerpt(text), extract_word_counts(text)):
+                    self.assertNotIn("orchid", result)
+                    self.assertNotIn("glacier", result)
+                    self.assertIn("lighthouse", result)
+                    self.assertIn("walnut", result)
 
     def test_quotes_hide_paths_but_stay_readable(self):
         self.assertEqual(_excerpt("In C:\\Users\\sam\\app\\main.py, fix it"), "In [file], fix it")
