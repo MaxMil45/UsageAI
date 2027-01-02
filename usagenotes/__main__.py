@@ -360,7 +360,9 @@ def load_snapshot(
     """Load local logs, cached PRs, readings, actions, and plan into one snapshot."""
     args.data_dir.mkdir(parents=True, exist_ok=True)
     cache_path = args.data_dir / "cache.json"
+    cache_existed = cache_path.exists()
     cache = load_cache(cache_path)
+    cache_len_before = len(cache["files"])
 
     claude_files = list_claude_files(args.claude_dir)
     gemini_transcripts = _gemini_transcripts(args.gemini_dir, args.t3_dir)
@@ -380,7 +382,14 @@ def load_snapshot(
     codex_data = load_codex_data(args.codex_dir, cache, now, lookback_days=args.days)
     gemini_data = load_antigravity_data(args.t3_dir, now, lookback_days=args.days)
     t3_meta = load_t3_metadata(args.t3_dir)
-    save_cache(cache_path, cache)
+    if (
+        not cache_existed
+        or pre_scanned
+        or claude_data.get("files_scanned", 0) > 0
+        or codex_data.get("files_scanned", 0) > 0
+        or len(cache["files"]) != cache_len_before
+    ):
+        save_cache(cache_path, cache)
     archive = load_readings(args.data_dir)
     checks = [r for r in codex_checks(codex_data) if r["at"] <= now]
     if checks:

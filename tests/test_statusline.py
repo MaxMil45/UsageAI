@@ -419,6 +419,20 @@ class StatuslineTests(unittest.TestCase):
             self.assertTrue(cmd.endswith('"'), cmd)
             self.assertNotIn("\\", cmd)
 
+    def test_statusline_preserves_damaged_lines_in_readings(self) -> None:
+        self.data.mkdir(parents=True, exist_ok=True)
+        bad_line = '{"provider":"claude","at":1800000000'
+        rfile = self.data / "readings.jsonl"
+        rfile.write_text(bad_line + "\n", encoding="utf-8")
+        reset_5h = int(NOW + 2 * HOUR)
+        raw = json.dumps(_payload(five_hour={"used_percentage": 40, "resets_at": reset_5h}))
+        rc, out, err = _run_main(raw, self.data)
+        self.assertEqual((rc, err), (0, ""))
+        self.assertIn("Session 40% used", out)
+        lines = rfile.read_text(encoding="utf-8").splitlines()
+        self.assertIn(bad_line, lines)
+        self.assertEqual(len(load_readings(self.data)), 1)
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -427,9 +427,12 @@ def _allowance_rows(
         elif key == "claude":
             add(label, "no percentage yet", None, True,
                 [earlier, "Record it automatically: python -m usagenotes statusline --setup. Or type it in: python -m usagenotes reading claude"], claude_now.get("resets_at"), None)
+        elif key == "codex":
+            add(label, "no reading", None, True,
+                [earlier, "Codex logs its own limits during a session, and T3 Code saves them too. Or enter one: python -m usagenotes reading codex"], None, None)
         else:
             add(label, "no reading", None, True,
-                [earlier, f"Enter one with: python -m usagenotes reading {key}"], None, None)
+                [earlier, f"T3 Code saves this automatically. Without T3 Code, enter one: python -m usagenotes reading {key}"], None, None)
 
         if state and state["week_left"] is not None:
             used = 100.0 - state["week_left"]
