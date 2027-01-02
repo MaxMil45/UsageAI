@@ -27,7 +27,7 @@ import time
 from pathlib import Path
 from typing import Any
 
-from usagenotes.readings import _AUTO, SAME_HIT, record_readings
+from usagenotes.readings import _AUTO, SAME_HIT, _read_readings_raw, record_readings
 
 DEFAULT_ROOT = Path(__file__).resolve().parent.parent
 MAX_STDIN_BYTES = 1_048_576
@@ -150,24 +150,8 @@ def format_statusline(reading: dict[str, Any] | None) -> str:
 
 def _load_existing_readings(path: Path) -> list[dict[str, Any]]:
     """Load valid readings, letting OSError propagate when the file is locked."""
-    if not path.exists():
-        return []
-    text = path.read_text(encoding="utf-8", errors="replace")
-    out: list[dict[str, Any]] = []
-    for line in text.splitlines():
-        try:
-            obj = json.loads(line)
-        except ValueError:
-            continue
-        if (
-            isinstance(obj, dict)
-            and obj.get("provider")
-            and isinstance(obj.get("at"), (int, float))
-            and not isinstance(obj.get("at"), bool)
-            and math.isfinite(obj["at"])
-        ):
-            out.append(obj)
-    return out
+    readings, _ = _read_readings_raw(path)
+    return readings
 
 
 def _is_stale(existing: list[dict[str, Any]], new: dict[str, Any]) -> bool:

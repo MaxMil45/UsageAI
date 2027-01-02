@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import datetime as dt
 import json
+import math
 import re
 import statistics
 from pathlib import Path
@@ -203,24 +204,44 @@ def _used(steps: Steps, after: float, upto: float) -> float:
     return sum(u for t, u in steps if after < t <= upto)
 
 
-def load_readings(data_dir: Path) -> list[dict[str, Any]]:
-    path = data_dir / "readings.jsonl"
+def _is_valid_reading(obj: Any) -> bool:
+    return (
+        isinstance(obj, dict)
+        and bool(obj.get("provider"))
+        and isinstance(obj.get("at"), (int, float))
+        and not isinstance(obj.get("at"), bool)
+        and math.isfinite(obj["at"])
+    )
+
+
+def _read_readings_raw(path: Path) -> tuple[list[dict[str, Any]], list[str]]:
+    """Return (valid_readings, preserved_raw_lines).
+
+    Non-empty lines that cannot be parsed or do not match the expected reading
+    shape are preserved verbatim so rewrites never silently discard them.
+    """
     if not path.exists():
-        return []
+        return [], []
     out: list[dict[str, Any]] = []
+    preserved: list[str] = []
     for line in path.read_text(encoding="utf-8", errors="replace").splitlines():
+        if not line.strip():
+            continue
         try:
             obj = json.loads(line)
         except ValueError:
+            preserved.append(line)
             continue
-        if (
-            isinstance(obj, dict)
-            and obj.get("provider")
-            and isinstance(obj.get("at"), (int, float))
-            and not isinstance(obj.get("at"), bool)
-        ):
+        if _is_valid_reading(obj):
             out.append(obj)
-    return out
+        else:
+            preserved.append(line)
+    return out, preserved
+
+
+def load_readings(data_dir: Path) -> list[dict[str, Any]]:
+    readings, _ = _read_readings_raw(data_dir / "readings.jsonl")
+    return readings
 
 
 def _stamp(raw: Any) -> float | None:
@@ -313,7 +334,12 @@ def record_readings(
     existing_readings: list[dict[str, Any]] | None = None,
 ) -> list[dict[str, Any]]:
     """Archive distinct checks, returning the original calibration sample only."""
-    readings = existing_readings if existing_readings is not None else load_readings(data_dir)
+    readings_path = data_dir / "readings.jsonl"
+    preserved: list[str] | None = None
+    if existing_readings is not None:
+        readings = existing_readings
+    else:
+        readings, preserved = _read_readings_raw(readings_path)
     shown = _last_display(data_dir, provider)
     seen = {_identity(r) for r in readings if r["provider"] == provider}
     changed = False
@@ -365,8 +391,13 @@ def record_readings(
                 r["unit_rules"] = CLAUDE_UNIT_RULES
             changed = True
         previous_reset = reset or previous_reset
-    if readings and (changed or not (data_dir / "readings.jsonl").exists()):
-        atomic_write_text(data_dir / "readings.jsonl", "".join(json.dumps(r) + "\n" for r in readings))
+    if readings and (changed or not readings_path.exists()):
+        if preserved is None:
+            _, preserved = _read_readings_raw(readings_path)
+        content = "".join(json.dumps(r) + "\n" for r in readings)
+        if preserved:
+            content += "".join(line + "\n" for line in preserved)
+        atomic_write_text(readings_path, content)
     return active
 
 

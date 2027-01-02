@@ -132,3 +132,92 @@ class AccuracyTests(unittest.TestCase):
         detail = age_detail(rows, "codex", now, dict(reading(at=now - 60), provider="codex", session_resets_at=now + 3600))
         self.assertIn("0/10 checks", detail)
         self.assertNotIn("Compared with", detail)
+
+    def test_record_readings_preserves_damaged_and_unrecognized_lines(self):
+        damaged = [
+            '{"provider":"claude","at":1800000000',
+            '[]',
+            '{"provider":"","at":1800000000,"source":"manual"}',
+            '{"provider":"claude","at":true,"source":"manual"}',
+            '{"provider":"claude","at":NaN,"source":"manual"}',
+            '{"future_schema":true}',
+        ]
+        valid = reading(T - 60, left=70)
+        with tempfile.TemporaryDirectory() as folder:
+            path = Path(folder)
+            rfile = path / "readings.jsonl"
+            rfile.write_text("\n".join([json.dumps(valid), *damaged]) + "\n", encoding="utf-8")
+            # Adding two readings in a row preserves every damaged line exactly once.
+            record_readings(path, "claude", [reading(T + 10, left=60)], [])
+            archive = load_readings(path)
+            record_readings(path, "codex", [dict(reading(T + 20, left=55), provider="codex")], [], existing_readings=archive)
+            raw_lines = rfile.read_text(encoding="utf-8").splitlines()
+            for line in damaged:
+                self.assertEqual(raw_lines.count(line), 1, f"lost or duplicated: {line}")
+            self.assertEqual(len(load_readings(path)), 3)
+
+            # A file containing only damaged lines keeps them when the first valid reading arrives.
+            only_bad = Path(folder) / "only_bad"
+            only_bad.mkdir()
+            bad_file = only_bad / "readings.jsonl"
+            bad_file.write_text(damaged[0] + "\n", encoding="utf-8")
+            record_readings(only_bad, "gemini", [dict(reading(T, left=80), provider="gemini")], [])
+            lines = bad_file.read_text(encoding="utf-8").splitlines()
+            self.assertIn(damaged[0], lines)
+            self.assertEqual(len(load_readings(only_bad)), 1)
+
+    def test_no_reading_hints_reflect_automatic_sources(self):
+        rows = {row["label"]: row["detail"] for row in analyze_now({}, {}, {}, T)["allowance"]}
+        codex_hint = " ".join(rows["ChatGPT 5 hours"])
+        gemini_hint = " ".join(rows["Gemini 5 hours"])
+        self.assertIn("Codex logs its own limits", codex_hint)
+        self.assertIn("T3 Code", codex_hint)
+        self.assertIn("python -m usagenotes reading codex", codex_hint)
+        self.assertIn("T3 Code saves this automatically", gemini_hint)
+        self.assertIn("python -m usagenotes reading gemini", gemini_hint)
+
+    def test_warm_runs_skip_rewriting_unchanged_caches(self):
+        from usagenotes.__main__ import main as cli_main
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder)
+            claude = root / "claude" / "demo"
+            claude.mkdir(parents=True)
+            log = claude / "s1.jsonl"
+            stamp = dt.datetime.fromtimestamp(T - 60, dt.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+            log.write_text(json.dumps({
+                "type": "assistant", "timestamp": stamp, "cwd": "/work/demo",
+                "message": {
+                    "id": "m1", "model": "claude-sonnet-4-5",
+                    "content": [{"type": "tool_use", "id": "t1", "name": "Read", "input": {"file_path": "/work/demo/a.py"}}],
+                    "usage": {"input_tokens": 10, "cache_creation_input_tokens": 100, "cache_read_input_tokens": 200, "output_tokens": 50},
+                },
+            }) + "\n", encoding="utf-8")
+            os.utime(log, (T - 60, T - 60))
+            data_dir = root / "data"
+            argv = [
+                "--data-dir", str(data_dir), "--claude-dir", str(root / "claude"),
+                "--codex-dir", str(root / "none"), "--t3-dir", str(root / "none"),
+                "--gemini-dir", str(root / "none"), "--no-gh", "--no-notes", "--now", str(T),
+            ]
+            import contextlib, io
+            with contextlib.redirect_stdout(io.StringIO()):
+                cli_main(argv)
+            cache_names = (
+                "cache.json", "actions_cache.json", "gemini_actions_cache.json",
+                "claude_repeats_cache.json", "gemini_repeats_cache.json",
+            )
+            before = {name: (data_dir / name).stat().st_mtime_ns for name in cache_names}
+            with contextlib.redirect_stdout(io.StringIO()):
+                cli_main(["plan", *argv])
+            after = {name: (data_dir / name).stat().st_mtime_ns for name in cache_names}
+            self.assertEqual(before, after)
+            # Deleting the log must prune and rewrite the caches.
+            log.unlink()
+            with contextlib.redirect_stdout(io.StringIO()):
+                cli_main(argv)
+            cache_obj = json.loads((data_dir / "cache.json").read_text(encoding="utf-8"))
+            self.assertEqual(cache_obj["files"], {})
+            act_obj = json.loads((data_dir / "actions_cache.json").read_text(encoding="utf-8"))
+            self.assertEqual(act_obj["files"], {})
+            rep_obj = json.loads((data_dir / "claude_repeats_cache.json").read_text(encoding="utf-8"))
+            self.assertEqual(rep_obj["files"], {})

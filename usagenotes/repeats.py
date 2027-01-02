@@ -840,8 +840,11 @@ def _cached_summaries(
 ) -> list[dict[str, Any]]:
     """Summarise each recent log, reusing the cached summary of files that have not changed."""
     cache = load_cache(cache_path)
+    dirty = False
     if cache.get("rules") != RULES_VERSION:
         cache = {"files": {}, "rules": RULES_VERSION}
+        dirty = True
+    before_len = len(cache["files"])
     live: set[str] = set()
     entries: list[dict[str, Any]] = []
     cutoff = now - KEEP_DAYS * 86400
@@ -859,12 +862,14 @@ def _cached_summaries(
             if data is None:
                 data = summarize(path)
                 put_cached_entry(cache, sig, data)
+                dirty = True
         except OSError:
             continue
         live.add(sig[0])
         entries.append(data)
     prune_cache(cache, live)
-    save_cache(cache_path, cache)
+    if dirty or len(cache["files"]) != before_len or not cache_path.exists():
+        save_cache(cache_path, cache)
     return entries
 
 

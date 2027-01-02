@@ -464,8 +464,11 @@ def load_gemini_actions(
     """Summaries of recent Gemini/Antigravity transcripts, cached in `data/gemini_actions_cache.json`."""
     cache_path = data_dir / "gemini_actions_cache.json"
     cache = load_cache(cache_path)
+    dirty = False
     if cache.get("rules") != GEMINI_RULES_VERSION:
         cache = {"files": {}, "rules": GEMINI_RULES_VERSION}
+        dirty = True
+    before_len = len(cache["files"])
     live: set[str] = set()
     files = []
     paths = transcripts if transcripts is not None else _gemini_transcripts(gemini_dir, t3_dir)
@@ -479,12 +482,14 @@ def load_gemini_actions(
             if data is None:
                 data = summarize_gemini_file(path)
                 put_cached_entry(cache, sig, data)
+                dirty = True
         except OSError:
             continue
         live.add(sig[0])
         files.append(data)
     prune_cache(cache, live)
-    save_cache(cache_path, cache)
+    if dirty or len(cache["files"]) != before_len or not cache_path.exists():
+        save_cache(cache_path, cache)
     return combine(files, now, lookback_days)
 
 
@@ -499,8 +504,11 @@ def load_actions(
     """Summaries of every recent Claude log. Unchanged files come from `data/actions_cache.json`."""
     cache_path = data_dir / "actions_cache.json"
     cache = load_cache(cache_path)
+    dirty = False
     if cache.get("rules") != RULES_VERSION:
         cache = {"files": {}, "rules": RULES_VERSION}
+        dirty = True
+    before_len = len(cache["files"])
     live: set[str] = set()
     files = []
     if claude_files is None:
@@ -517,12 +525,14 @@ def load_actions(
             if data is None:
                 data = summarize_file(path, "subagents" in path.relative_to(claude_dir).parts)
                 put_cached_entry(cache, sig, data)
+                dirty = True
         except OSError:
             continue
         live.add(sig[0])
         files.append(data)
     prune_cache(cache, live)
-    save_cache(cache_path, cache)
+    if dirty or len(cache["files"]) != before_len or not cache_path.exists():
+        save_cache(cache_path, cache)
     return combine(files, now, lookback_days)
 
 

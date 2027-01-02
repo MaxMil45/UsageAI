@@ -364,8 +364,6 @@ def analyze_rereading_provider(
             }
         )
 
-    tok_totals: dict[str, int] = collections.defaultdict(int)
-    cost_totals: dict[str, float] = collections.defaultdict(float)
     bucket_data: dict[str, dict[str, float]] = {
         label: {"steps": 0.0, "cache_read_tokens": 0.0, "cache_read_cost": 0.0}
         for label, _, _ in SIZE_BUCKETS
@@ -373,6 +371,15 @@ def analyze_rereading_provider(
     chat_agg: dict[str, dict[str, Any]] = {}
     streams: dict[tuple[str, bool, str], list[dict[str, Any]]] = collections.defaultdict(list)
 
+    r_in = float(r["input"])
+    r_cr = float(r["cache_read"])
+    r_c5 = float(r["cache_write_5m"])
+    r_c1h = float(r["cache_write_1h"])
+    r_co = float(r["cache_write_other"])
+    r_out = float(r["output"])
+
+    tot_new = tot_cr = tot_c5 = tot_c1h = tot_co = tot_out = 0
+    cost_new = cost_cr = cost_c5 = cost_c1h = cost_co = cost_out = 0.0
     total_cost = 0.0
     total_cr_cost = 0.0
     saw_split = False
@@ -386,44 +393,56 @@ def analyze_rereading_provider(
         has_split = (cc_5m > 0 or cc_1h > 0) and (cc_5m + cc_1h) <= cc
         if has_split:
             saw_split = True
-
-        comps = step_token_costs(
-            provider=provider,
-            inp=inp,
-            cr=cr,
-            cc=cc,
-            out=out,
-            cc_5m=cc_5m,
-            cc_1h=cc_1h,
-            weight=s["weight"],
-        )
-        step_cost = sum(comps.values())
-        total_cost += step_cost
-        total_cr_cost += comps["cache_read"]
-
-        tok_totals["new_input"] += inp
-        tok_totals["cache_read"] += cr
-        if has_split:
-            tok_totals["cache_write_5m"] += cc_5m
-            tok_totals["cache_write_1h"] += cc_1h
-            tok_totals["cache_write_other"] += max(0, cc - cc_5m - cc_1h)
+            c5 = cc_5m
+            c1h = cc_1h
+            c_other = cc - c5 - c1h
         else:
-            tok_totals["cache_write_other"] += cc
-        tok_totals["output"] += out
+            c5 = 0
+            c1h = 0
+            c_other = cc
 
-        for k, v in comps.items():
-            cost_totals[k] += v
+        scale = s["weight"] / 1e6
+        c_new = inp * r_in * scale
+        c_cr = cr * r_cr * scale
+        c_c5 = c5 * r_c5 * scale
+        c_c1h = c1h * r_c1h * scale
+        c_co = c_other * r_co * scale
+        c_out = out * r_out * scale
+        total_cost += c_new + c_cr + c_c5 + c_c1h + c_co + c_out
+        total_cr_cost += c_cr
 
-        blabel = _bucket_label(s["ctx"])
+        tot_new += inp
+        tot_cr += cr
+        tot_c5 += c5
+        tot_c1h += c1h
+        tot_co += c_other
+        tot_out += out
+
+        cost_new += c_new
+        cost_cr += c_cr
+        cost_c5 += c_c5
+        cost_c1h += c_c1h
+        cost_co += c_co
+        cost_out += c_out
+
+        ctx = s["ctx"]
+        if ctx < 100_000:
+            blabel = "under 100k"
+        elif ctx < 200_000:
+            blabel = "100k to 200k"
+        elif ctx < 400_000:
+            blabel = "200k to 400k"
+        else:
+            blabel = "over 400k"
         bd = bucket_data[blabel]
         bd["steps"] += 1
         bd["cache_read_tokens"] += cr
-        bd["cache_read_cost"] += comps["cache_read"]
+        bd["cache_read_cost"] += c_cr
 
         sid = s["session_id"]
-        ca = chat_agg.setdefault(
-            sid,
-            {
+        ca = chat_agg.get(sid)
+        if ca is None:
+            ca = {
                 "session_id": sid,
                 "title": s["title"],
                 "project": s["project"],
@@ -431,19 +450,36 @@ def analyze_rereading_provider(
                 "max_size": 0,
                 "cache_read_tokens": 0,
                 "cache_read_cost": 0.0,
-            },
-        )
+            }
+            chat_agg[sid] = ca
         ca["steps"] += 1
-        if s["ctx"] > ca["max_size"]:
-            ca["max_size"] = s["ctx"]
+        if ctx > ca["max_size"]:
+            ca["max_size"] = ctx
         ca["cache_read_tokens"] += cr
-        ca["cache_read_cost"] += comps["cache_read"]
+        ca["cache_read_cost"] += c_cr
         if not s["is_subagent"] and s["title"] and s["title"] != sid[:8]:
             ca["title"] = s["title"]
         if s["project"] and s["project"] != "Unknown":
             ca["project"] = s["project"]
 
         streams[(sid, s["is_subagent"], s["stream_id"])].append(s)
+
+    tok_totals = {
+        "new_input": tot_new,
+        "cache_read": tot_cr,
+        "cache_write_5m": tot_c5,
+        "cache_write_1h": tot_c1h,
+        "cache_write_other": tot_co,
+        "output": tot_out,
+    }
+    cost_totals = {
+        "new_input": cost_new,
+        "cache_read": cost_cr,
+        "cache_write_5m": cost_c5,
+        "cache_write_1h": cost_c1h,
+        "cache_write_other": cost_co,
+        "output": cost_out,
+    }
 
     # Sort each context stream chronologically.
     for st in streams.values():
